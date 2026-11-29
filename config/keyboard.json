@@ -2,6 +2,11 @@
   "$schema": "../schemas/keyboard.schema.json",
   "bindings": [
     {
+      "keys": "secondary-shift-n",
+      "action": "new_window",
+      "context": "Workspace"
+    },
+    {
       "keys": "secondary-o",
       "action": "open",
       "context": "Workspace"
@@ -160,6 +165,21 @@
       "keys": "secondary-alt-i",
       "action": "toggle_invert",
       "context": "Search"
+    },
+    {
+      "keys": "tab",
+      "action": "next_snippet_placeholder",
+      "context": "Snippet"
+    },
+    {
+      "keys": "shift-tab",
+      "action": "previous_snippet_placeholder",
+      "context": "Snippet"
+    },
+    {
+      "keys": "escape",
+      "action": "exit_snippet",
+      "context": "Snippet"
     },
     {
       "keys": "enter",

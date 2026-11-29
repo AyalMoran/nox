@@ -32,6 +32,10 @@ use nox::{
     },
     selection::{LineSelection, TextPosition, TextSelection, word_range_at},
     session::{self, SavedTab, Session},
+    snippet::{
+        ParsedSnippet, SnippetEditOutcome, SnippetInstantiation, SnippetNavOutcome, SnippetSession,
+        SnippetVisualKind,
+    },
     stdin::StdinSpool,
     zoom::{
         DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, ZoomMetrics, clamp_zoom_percent,
@@ -57,7 +61,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -171,10 +175,31 @@ fn utf16_range_for_utf8(text: &str, range: std::ops::Range<usize>) -> std::ops::
     start..end
 }
 
+fn utf8_offset_for_utf16(text: &str, utf16_offset: usize) -> usize {
+    let mut utf16 = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16 >= utf16_offset {
+            return byte_idx;
+        }
+        utf16 += ch.len_utf16();
+    }
+    text.len()
+}
+
+fn utf8_range_for_utf16(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let start = utf8_offset_for_utf16(text, range.start);
+    let end = utf8_offset_for_utf16(text, range.end);
+    start.min(end)..start.max(end)
+}
+
 const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BULK_BOOKMARK_LINES: usize = 100_000;
 const SEARCH_INDICATOR_DELAY: Duration = Duration::from_millis(150);
+const LAUNCH_OPEN_URLS_WINDOW: Duration = Duration::from_secs(1);
 const MAX_CLOSED_TABS: usize = 50;
+const NEW_WINDOW_CASCADE_OFFSET: Pixels = px(28.);
+const MIN_WINDOW_WIDTH: Pixels = px(640.);
+const MIN_WINDOW_HEIGHT: Pixels = px(480.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pane {
@@ -218,6 +243,15 @@ struct PendingReveal {
 pub enum InputSource {
     File(PathBuf),
     Stdin(StdinSpool),
+}
+
+enum WindowLaunch {
+    Initial(Vec<InputSource>),
+    NewWindow {
+        recent: Option<Vec<PathBuf>>,
+        results_height: Option<f32>,
+        zoom_percent: Option<u16>,
+    },
 }
 
 struct Tab {
@@ -412,6 +446,7 @@ struct ClosedTab {
 enum Message {
     Loaded(usize, Result<Arc<LogFile>, String>),
     Exported(Result<(), String>),
+    OpenExternalPaths(Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,6 +502,9 @@ pub struct Workspace {
     active: usize,
     next_id: usize,
     input: Entity<EditableTextState>,
+    last_handled_input_version: u16,
+    snippet_session: Option<SnippetSession>,
+    suppress_snippet_selection_check: bool,
     path_input: Entity<EditableTextState>,
     last_handled_path_version: u16,
     path_completions: CompletionResult,
@@ -512,6 +550,7 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     state_path: Option<PathBuf>,
     ephemeral_only: bool,
+    launched_without_explicit_inputs: Option<Instant>,
     recent: Vec<PathBuf>,
     show_files: bool,
     header_click_armed: bool,
@@ -537,13 +576,72 @@ impl Workspace {
         )
     }
 
+    #[cfg(test)]
     fn new_with_inputs(
         config: Config,
         inputs: Vec<InputSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel();
+        let explicit_launch = !inputs.is_empty();
+        Self::new_with_launch_and_channel(
+            config,
+            WindowLaunch::Initial(inputs),
+            explicit_launch,
+            mpsc::channel(),
+            window,
+            cx,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_channel(
+        config: Config,
+        inputs: Vec<InputSource>,
+        explicit_launch: bool,
+        channel: (Sender<Message>, Receiver<Message>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_launch_and_channel(
+            config,
+            WindowLaunch::Initial(inputs),
+            explicit_launch,
+            channel,
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_launch(
+        config: Config,
+        launch: WindowLaunch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let explicit_launch = match &launch {
+            WindowLaunch::Initial(inputs) => !inputs.is_empty(),
+            WindowLaunch::NewWindow { .. } => true,
+        };
+        Self::new_with_launch_and_channel(
+            config,
+            launch,
+            explicit_launch,
+            mpsc::channel(),
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_launch_and_channel(
+        config: Config,
+        launch: WindowLaunch,
+        explicit_launch: bool,
+        channel: (Sender<Message>, Receiver<Message>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (sender, receiver) = channel;
         let focus = cx.focus_handle();
         let results_focus = cx.focus_handle();
         let presets_focus = cx.focus_handle();
@@ -591,11 +689,29 @@ impl Workspace {
         } else {
             Session::default()
         };
-        let restore = inputs.is_empty() && config.files.restore_session;
-        let ephemeral_only = !inputs.is_empty()
-            && inputs
-                .iter()
-                .all(|input| matches!(input, InputSource::Stdin(_)));
+        let (inputs, restore, ephemeral_only, seed_recent, seed_results_height, seed_zoom_percent) =
+            match launch {
+                WindowLaunch::Initial(inputs) => {
+                    let restore = inputs.is_empty() && config.files.restore_session;
+                    let ephemeral_only = !inputs.is_empty()
+                        && inputs
+                            .iter()
+                            .all(|input| matches!(input, InputSource::Stdin(_)));
+                    (inputs, restore, ephemeral_only, None, None, None)
+                }
+                WindowLaunch::NewWindow {
+                    recent,
+                    results_height,
+                    zoom_percent,
+                } => (
+                    Vec::new(),
+                    false,
+                    true,
+                    recent,
+                    results_height,
+                    zoom_percent,
+                ),
+            };
         let inputs = if restore {
             saved
                 .tabs
@@ -606,18 +722,24 @@ impl Workspace {
             inputs
         };
         let results_height = if config.files.restore_session {
-            saved.results_height.unwrap_or(config.window.results_height)
+            seed_results_height
+                .or(saved.results_height)
+                .unwrap_or(config.window.results_height)
         } else {
             config.window.results_height
         };
         let zoom_percent = if config.files.restore_session {
-            saved
-                .zoom_percent
+            seed_zoom_percent
+                .or(saved.zoom_percent)
                 .map(clamp_zoom_percent)
                 .unwrap_or(DEFAULT_ZOOM_PERCENT)
         } else {
             DEFAULT_ZOOM_PERCENT
         };
+        let input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let input_focus = input.read(cx).focus_handle(cx);
+        let last_handled_input_version = input.read(cx).version();
+        let recent = seed_recent.unwrap_or(saved.recent);
         let path_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let path_focus = path_input.read(cx).focus_handle(cx);
         let last_handled_path_version = path_input.read(cx).version();
@@ -630,6 +752,15 @@ impl Workspace {
                 async {}
             }),
             cx.on_release(|this, cx| this.save_session(cx)),
+            cx.subscribe_in(&input, window, |this, _, _: &TextChanged, window, cx| {
+                this.on_search_input_changed(window, cx);
+            }),
+            cx.observe_in(&input, window, |this, _, window, cx| {
+                this.on_search_input_observed(window, cx);
+            }),
+            cx.on_blur(&input_focus, window, |this, window, cx| {
+                this.on_search_input_blur(window, cx);
+            }),
             cx.subscribe_in(
                 &path_input,
                 window,
@@ -681,7 +812,10 @@ impl Workspace {
             closed_tabs: VecDeque::new(),
             active: 0,
             next_id: 0,
-            input: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
+            input,
+            last_handled_input_version,
+            snippet_session: None,
+            suppress_snippet_selection_check: false,
             path_input,
             last_handled_path_version,
             path_completions: CompletionResult::default(),
@@ -731,7 +865,8 @@ impl Workspace {
                 None
             },
             ephemeral_only,
-            recent: saved.recent,
+            launched_without_explicit_inputs: None,
+            recent,
             show_files: false,
             header_click_armed: false,
             #[cfg(test)]
@@ -756,6 +891,12 @@ impl Workspace {
                 .map(|tab| tab.query.clone())
                 .unwrap_or_default();
             this.input.update(cx, |input, cx| input.emplace(&query, cx));
+        }
+        if !explicit_launch {
+            this.launched_without_explicit_inputs = Some(Instant::now());
+        }
+        if !restore && !this.ephemeral_only && !this.tabs.is_empty() {
+            this.save_session(cx);
         }
         this.sync_path_input(cx);
         if let Some(error) = session_error {
@@ -817,6 +958,7 @@ impl Workspace {
     }
 
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         let path = path.canonicalize().unwrap_or(path);
         if let Some(index) = self
             .tabs
@@ -844,6 +986,7 @@ impl Workspace {
     }
 
     fn open_stdin(&mut self, spool: StdinSpool, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         let path = spool.path().to_path_buf();
         let stdin_finished = spool.is_finished();
         self.show_files = false;
@@ -859,6 +1002,44 @@ impl Workspace {
         self.tabs.push(tab);
         self.switch(self.tabs.len() - 1, cx);
         self.load(self.active);
+        cx.notify();
+    }
+
+    fn open_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let replace_launch_session = self
+            .launched_without_explicit_inputs
+            .take()
+            .is_some_and(|launched_at| launched_at.elapsed() < LAUNCH_OPEN_URLS_WINDOW);
+        if replace_launch_session {
+            self.tabs.clear();
+            self.closed_tabs.clear();
+            self.active = 0;
+            self.active_pane = Pane::Main;
+            self.show_goto = false;
+            self.show_files = false;
+            self.header_click_armed = false;
+            self.drag_selecting = None;
+            self.text_drag = None;
+            self.scrollbar_drag = None;
+            self.results_resize_drag = None;
+            self.resize_motion.cancel();
+            self.results_height = self.target_results_height;
+            self.clear_scrollbar_states();
+            self.clear_row_layouts();
+            self.dismiss_presets(cx);
+            self.close_path_completions();
+            self.exit_snippet_mode();
+            self.input.update(cx, |input, cx| input.emplace("", cx));
+        }
+        for path in paths {
+            self.open(path, cx);
+        }
+        self.save_session(cx);
+        self.sync_path_input(cx);
+        cx.activate(true);
         cx.notify();
     }
 
@@ -888,6 +1069,7 @@ impl Workspace {
     }
 
     fn activate_tab(&mut self, index: usize, save_current_query: bool, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         if save_current_query && let Some(tab) = self.tabs.get_mut(self.active) {
             tab.query = self.input.read(cx).as_str().to_string();
         }
@@ -903,12 +1085,13 @@ impl Workspace {
         self.clear_row_layouts();
         self.dismiss_presets(cx);
         self.close_path_completions();
+        self.exit_snippet_mode();
         let query = self
             .tabs
             .get(index)
             .map(|tab| tab.query.clone())
             .unwrap_or_default();
-        self.input.update(cx, |input, cx| input.emplace(&query, cx));
+        self.set_search_input_silently(&query, None, cx);
         self.sync_path_input(cx);
         cx.notify();
     }
@@ -967,6 +1150,7 @@ impl Workspace {
     }
 
     fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         if index >= self.tabs.len() {
             return;
         }
@@ -984,13 +1168,14 @@ impl Workspace {
         self.clear_row_layouts();
         self.dismiss_presets(cx);
         self.close_path_completions();
+        self.exit_snippet_mode();
         let removed = self.tabs.remove(index);
         self.record_closed_tab(index, &removed);
         if self.tabs.is_empty() {
             self.active = 0;
             self.active_pane = Pane::Main;
             self.show_goto = false;
-            self.input.update(cx, |input, cx| input.emplace("", cx));
+            self.set_search_input_silently("", None, cx);
         } else {
             if index < self.active {
                 self.active -= 1;
@@ -1002,13 +1187,14 @@ impl Workspace {
                 .get(self.active)
                 .map(|tab| tab.query.clone())
                 .unwrap_or_default();
-            self.input.update(cx, |input, cx| input.emplace(&query, cx));
+            self.set_search_input_silently(&query, None, cx);
         }
         self.sync_path_input(cx);
         cx.notify();
     }
 
     fn replace_active_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         if self.tabs.is_empty() {
             self.open(path, cx);
             return;
@@ -1111,6 +1297,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let include_bookmarks = self.config.viewer.include_bookmarks;
+        if index == self.active {
+            self.exit_snippet_mode();
+        }
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -1282,7 +1471,8 @@ impl Workspace {
     }
 
     fn clear_search(&mut self, cx: &mut Context<Self>) {
-        self.input.update(cx, |input, cx| input.emplace("", cx));
+        self.exit_snippet_mode();
+        self.set_search_input_silently("", None, cx);
         self.start_search(self.active, cx);
     }
 
@@ -1350,6 +1540,9 @@ impl Workspace {
                         Ok(()) => StatusMessage::success("Exported"),
                         Err(error) => StatusMessage::error(format!("Export failed: {error}")),
                     });
+                }
+                Message::OpenExternalPaths(paths) => {
+                    self.open_external_paths(paths, cx);
                 }
             }
         }
@@ -1426,6 +1619,17 @@ impl Workspace {
         if changed {
             cx.notify();
         }
+    }
+
+    fn open_new_window(&self, window: &Window, cx: &mut Context<Self>) {
+        let config = self.config.clone();
+        let options = workspace_window_options(&config, Some(window), cx);
+        let launch = WindowLaunch::NewWindow {
+            recent: Some(self.recent.clone()),
+            results_height: Some(self.target_results_height),
+            zoom_percent: Some(self.zoom_percent),
+        };
+        spawn_new_workspace_window(config, launch, options, cx);
     }
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
@@ -2155,10 +2359,8 @@ impl Workspace {
         };
         self.show_goto = false;
         self.dismiss_presets(cx);
-        self.input.update(cx, |input, cx| {
-            input.emplace(&text, cx);
-            input.move_to(text.len(), cx);
-        });
+        self.exit_snippet_mode();
+        self.set_search_input_silently(&text, Some(text.len()..text.len()), cx);
         self.input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
@@ -2191,10 +2393,8 @@ impl Workspace {
         let next = append_regex_alternative(self.input.read(cx).as_str(), &escaped);
         self.show_goto = false;
         self.dismiss_presets(cx);
-        self.input.update(cx, |input, cx| {
-            input.emplace(&next, cx);
-            input.move_to(next.len(), cx);
-        });
+        self.exit_snippet_mode();
+        self.set_search_input_silently(&next, Some(next.len()..next.len()), cx);
         self.input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
@@ -2460,6 +2660,7 @@ impl Workspace {
     }
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         match command {
             Command::ShowFiles => {
                 self.dismiss_presets(cx);
@@ -2475,6 +2676,18 @@ impl Workspace {
             }
             Command::AppendPreset => {
                 self.append_selected_preset(window, cx);
+                return;
+            }
+            Command::NextSnippetPlaceholder => {
+                self.next_snippet_placeholder(window, cx);
+                return;
+            }
+            Command::PreviousSnippetPlaceholder => {
+                self.previous_snippet_placeholder(window, cx);
+                return;
+            }
+            Command::ExitSnippet => {
+                self.exit_snippet_command(window, cx);
                 return;
             }
             Command::NextLine
@@ -2721,6 +2934,10 @@ impl Workspace {
                     }
                 }
             }
+            Command::NewWindow => {
+                self.open_new_window(window, cx);
+                return;
+            }
             Command::Open => self.choose_file(cx),
             Command::Quit => {
                 #[cfg(test)]
@@ -2775,6 +2992,7 @@ impl Workspace {
             | Command::ToggleWholeWord
             | Command::ToggleInvert => {
                 let input_empty = self.input.read(cx).as_str().is_empty();
+                let in_snippet = self.snippet_session.is_some();
                 let should_search = if let Some(tab) = self.tabs.get_mut(self.active) {
                     match command {
                         Command::ToggleRegex => {
@@ -2795,7 +3013,7 @@ impl Workspace {
                         }
                         _ => unreachable!(),
                     }
-                    !input_empty || !tab.query.is_empty()
+                    !in_snippet && (!input_empty || !tab.query.is_empty())
                 } else {
                     false
                 };
@@ -3500,7 +3718,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .filter(|(_, preset)| {
-                preset.pattern == current_input
+                preset.pattern.as_deref() == Some(current_input)
                     && preset.mode == options.mode
                     && preset.highlight_match == options.highlight_matches
                     && preset.match_case.matches(options.case_sensitive)
@@ -3633,6 +3851,235 @@ impl Workspace {
         }
     }
 
+    fn exit_snippet_mode(&mut self) {
+        self.snippet_session = None;
+    }
+
+    fn set_search_input_silently(
+        &mut self,
+        text: &str,
+        selection: Option<std::ops::Range<usize>>,
+        cx: &mut Context<Self>,
+    ) -> u16 {
+        self.suppress_snippet_selection_check = true;
+        let version = self.input.update(cx, |input, cx| {
+            if input.as_str() != text {
+                input.emplace(text, cx);
+            }
+            if let Some(range) = selection {
+                input.move_to(range.start, cx);
+                if range.start != range.end {
+                    input.select_to(range.end, cx);
+                }
+            }
+            input.version()
+        });
+        self.last_handled_input_version = version;
+        self.suppress_snippet_selection_check = false;
+        version
+    }
+
+    fn select_search_input_range(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        self.suppress_snippet_selection_check = true;
+        self.input.update(cx, |input, cx| {
+            input.move_to(range.start, cx);
+            if range.start != range.end {
+                input.select_to(range.end, cx);
+            }
+        });
+        self.suppress_snippet_selection_check = false;
+    }
+
+    fn current_search_input_selection(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::ops::Range<usize> {
+        let text = self.input.read(cx).as_str().to_owned();
+        self.input
+            .update(cx, |input, cx| input.selected_text_range(false, window, cx))
+            .map(|sel| utf8_range_for_utf16(&text, sel.range))
+            .unwrap_or(text.len()..text.len())
+    }
+
+    fn on_search_input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let version = self.input.read(cx).version();
+        if version == self.last_handled_input_version {
+            return;
+        }
+        if self.snippet_session.is_none() {
+            self.last_handled_input_version = version;
+            return;
+        }
+        let has_ime_marked = self
+            .input
+            .update(cx, |input, cx| input.marked_text_range(window, cx))
+            .is_some();
+        if has_ime_marked {
+            return;
+        }
+        let new_text = self.input.read(cx).as_str().to_owned();
+        let new_selection = self.current_search_input_selection(window, cx);
+        let outcome = self
+            .snippet_session
+            .as_mut()
+            .unwrap()
+            .apply_text_change(&new_text, new_selection);
+        match outcome {
+            SnippetEditOutcome::Updated {
+                synced_text: Some(synced),
+                selection,
+            } => {
+                self.set_search_input_silently(&synced, Some(selection), cx);
+            }
+            SnippetEditOutcome::Updated {
+                synced_text: None, ..
+            } => {
+                self.last_handled_input_version = version;
+            }
+            SnippetEditOutcome::Exit => {
+                self.last_handled_input_version = version;
+                self.exit_snippet_mode();
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_search_input_observed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suppress_snippet_selection_check || self.snippet_session.is_none() {
+            return;
+        }
+        if self.input.read(cx).version() != self.last_handled_input_version {
+            self.on_search_input_changed(window, cx);
+            return;
+        }
+        if self
+            .input
+            .update(cx, |input, cx| input.marked_text_range(window, cx))
+            .is_some()
+        {
+            return;
+        }
+        let selection = self.current_search_input_selection(window, cx);
+        if self
+            .snippet_session
+            .as_ref()
+            .is_some_and(|session| !session.contains_selection(selection))
+        {
+            self.exit_snippet_mode();
+            cx.notify();
+        }
+    }
+
+    fn on_search_input_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snippet_session.is_some() && window.is_window_active() {
+            self.exit_snippet_mode();
+            cx.notify();
+        }
+    }
+
+    fn next_snippet_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(outcome) = self
+            .snippet_session
+            .as_mut()
+            .map(SnippetSession::next_placeholder)
+        else {
+            return;
+        };
+        match outcome {
+            SnippetNavOutcome::Jump(range) => {
+                self.select_search_input_range(range, cx);
+                self.input.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            SnippetNavOutcome::Finish(final_offset) => {
+                self.exit_snippet_mode();
+                self.select_search_input_range(final_offset..final_offset, cx);
+                self.input.read(cx).focus_handle(cx).focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn previous_snippet_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self
+            .snippet_session
+            .as_mut()
+            .map(SnippetSession::previous_placeholder)
+        else {
+            return;
+        };
+        self.select_search_input_range(range, cx);
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn exit_snippet_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.snippet_session.take() else {
+            return;
+        };
+        let target_offset = if let Some(final_offset) = session.explicit_final_offset() {
+            final_offset
+        } else {
+            self.current_search_input_selection(window, cx).end
+        };
+        self.select_search_input_range(target_offset..target_offset, cx);
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn finish_snippet_to_search(
+        &mut self,
+        instantiation: SnippetInstantiation,
+        select_warning: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(warning) = select_warning {
+            self.status = Some(StatusMessage::warning(warning));
+        }
+        match instantiation {
+            SnippetInstantiation::Interactive(session) => {
+                let text = session.text().to_owned();
+                let range = session.current_selection();
+                self.snippet_session = Some(session);
+                let version = self.set_search_input_silently(&text, Some(range.clone()), cx);
+                self.input.read(cx).focus_handle(cx).focus(window, cx);
+                let expected_utf16 = utf16_range_for_utf8(&text, range.clone());
+                cx.on_next_frame(window, move |this, window, cx| {
+                    if this.snippet_session.is_none()
+                        || !this.input.read(cx).focus_handle(cx).is_focused(window)
+                    {
+                        return;
+                    }
+                    let unchanged = this.input.update(cx, |input, cx| {
+                        if input.version() != version {
+                            return false;
+                        }
+                        input
+                            .selected_text_range(false, window, cx)
+                            .is_some_and(|sel| sel.range == expected_utf16)
+                    });
+                    if unchanged {
+                        this.select_search_input_range(range, cx);
+                    }
+                });
+                cx.notify();
+            }
+            SnippetInstantiation::FinalCursorOnly { text, final_offset } => {
+                self.exit_snippet_mode();
+                self.set_search_input_silently(&text, Some(final_offset..final_offset), cx);
+                self.input.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
+            SnippetInstantiation::Plain { text } => {
+                self.exit_snippet_mode();
+                self.set_search_input_silently(&text, None, cx);
+                self.start_search(self.active, cx);
+                self.focus_visible_pane(self.active_pane, window, cx);
+            }
+        }
+    }
+
     fn finish_preset_to_search(
         &mut self,
         pattern: String,
@@ -3642,14 +4089,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.exit_snippet_mode();
         if has_select_text {
             if let Some(range) = select_range {
-                let version = self.input.update(cx, |input, cx| {
-                    input.emplace(&pattern, cx);
-                    input.move_to(range.start, cx);
-                    input.select_to(range.end, cx);
-                    input.version()
-                });
+                let version = self.set_search_input_silently(&pattern, Some(range.clone()), cx);
                 self.input.read(cx).focus_handle(cx).focus(window, cx);
                 let expected_utf16 = utf16_range_for_utf8(&pattern, range.clone());
                 cx.on_next_frame(window, move |this, window, cx| {
@@ -3665,17 +4108,11 @@ impl Workspace {
                             .is_some_and(|sel| sel.range == expected_utf16)
                     });
                     if unchanged {
-                        this.input.update(cx, |input, cx| {
-                            input.move_to(range.start, cx);
-                            input.select_to(range.end, cx);
-                        });
+                        this.select_search_input_range(range, cx);
                     }
                 });
             } else {
-                self.input.update(cx, |input, cx| {
-                    input.emplace(&pattern, cx);
-                    input.move_to(pattern.len(), cx);
-                });
+                self.set_search_input_silently(&pattern, Some(pattern.len()..pattern.len()), cx);
                 self.input.read(cx).focus_handle(cx).focus(window, cx);
                 if let Some(warning) = select_warning {
                     self.status = Some(StatusMessage::warning(warning));
@@ -3684,8 +4121,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.input
-            .update(cx, |input, cx| input.emplace(&pattern, cx));
+        self.set_search_input_silently(&pattern, None, cx);
         self.start_search(self.active, cx);
         self.focus_visible_pane(self.active_pane, window, cx);
     }
@@ -3703,11 +4139,32 @@ impl Workspace {
         self.show_goto = false;
         self.dismiss_presets(cx);
         self.preset_index = index;
+        if let Some(raw_snippet) = preset.snippet.as_deref() {
+            match ParsedSnippet::parse(raw_snippet) {
+                Ok(parsed) => {
+                    let instantiation = parsed.instantiate(false);
+                    self.finish_snippet_to_search(
+                        instantiation,
+                        preset.select_text_warning(),
+                        window,
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    self.status = Some(StatusMessage::error(format!(
+                        "Invalid snippet preset {:?}: {error}",
+                        preset.name
+                    )));
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let select_range = preset.select_text_range();
         let has_select_text = preset.select_text.is_some();
         let select_warning = preset.select_text_warning();
         self.finish_preset_to_search(
-            preset.pattern,
+            preset.pattern.unwrap_or_default(),
             select_range,
             has_select_text,
             select_warning,
@@ -3726,7 +4183,17 @@ impl Workspace {
         let Some(preset) = self.config.search.presets.get(index).cloned() else {
             return;
         };
-        if preset.pattern.is_empty() {
+        if let Some(raw_snippet) = preset.snippet.as_deref() {
+            if raw_snippet.is_empty() {
+                self.status = Some(StatusMessage::warning(format!(
+                    "Preset {:?} has an empty snippet",
+                    preset.name
+                )));
+                self.dismiss_presets(cx);
+                cx.notify();
+                return;
+            }
+        } else if preset.pattern.as_deref().unwrap_or_default().is_empty() {
             self.status = Some(StatusMessage::warning(format!(
                 "Preset {:?} has an empty pattern",
                 preset.name
@@ -3735,8 +4202,10 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let active_options = tab.options.clone();
+        self.exit_snippet_mode();
         let existing = self.input.read(cx).as_str().to_owned();
-        let appended = append_preset_to_regex(&existing, &tab.options, &preset);
+        let appended = append_preset_to_regex(&existing, &active_options, &preset);
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.options.case_sensitive = appended.case_sensitive;
             tab.options.whole_word = appended.whole_word;
@@ -3745,6 +4214,10 @@ impl Workspace {
         self.show_goto = false;
         self.dismiss_presets(cx);
         self.preset_index = index;
+        if let Some(instantiation) = appended.snippet {
+            self.finish_snippet_to_search(instantiation, preset.select_text_warning(), window, cx);
+            return;
+        }
         let has_select_text = preset.select_text.is_some();
         let select_warning = preset.select_text_warning();
         self.finish_preset_to_search(
@@ -6190,19 +6663,45 @@ impl Workspace {
                             .into_any_element()
                     };
 
-                    let pattern_element: AnyElement =
-                        if let Some(select_range) = preset.select_text_range() {
-                            let select_style = HighlightStyle {
+                    let is_snippet = preset.is_snippet();
+                    let pattern_element: AnyElement = if let Some(Ok(parsed)) =
+                        preset.parsed_snippet()
+                    {
+                        let preview = parsed.preview();
+                        if preview.highlight_ranges.is_empty() {
+                            preview.text.into_any_element()
+                        } else {
+                            let placeholder_style = HighlightStyle {
                                 color: Some(t.accent),
                                 background_color: Some(t.accent_subtle),
                                 ..Default::default()
                             };
-                            StyledText::new(preset.pattern.clone())
-                                .with_highlights(vec![(select_range, select_style)])
+                            let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = preview
+                                .highlight_ranges
+                                .into_iter()
+                                .map(|range| (range, placeholder_style))
+                                .collect();
+                            StyledText::new(preview.text)
+                                .with_highlights(highlights)
                                 .into_any_element()
-                        } else {
-                            preset.pattern.clone().into_any_element()
+                        }
+                    } else if let Some(select_range) = preset.select_text_range() {
+                        let select_style = HighlightStyle {
+                            color: Some(t.accent),
+                            background_color: Some(t.accent_subtle),
+                            ..Default::default()
                         };
+                        StyledText::new(preset.pattern.clone().unwrap_or_default())
+                            .with_highlights(vec![(select_range, select_style)])
+                            .into_any_element()
+                    } else {
+                        preset
+                            .pattern
+                            .clone()
+                            .or_else(|| preset.snippet.clone())
+                            .unwrap_or_default()
+                            .into_any_element()
+                    };
                     let select_warning = preset.select_text_warning();
                     let warning_tip_theme = t.clone();
                     let render_option_badge = |id_prefix: &'static str,
@@ -6354,6 +6853,24 @@ impl Workspace {
                                             })
                                             .when_some(whole_word_badge, |el, badge| {
                                                 el.child(badge)
+                                            })
+                                            .when(is_snippet, |el| {
+                                                el.child(
+                                                    div()
+                                                        .debug_selector(move || {
+                                                            format!("preset-snippet-{preset_index}")
+                                                        })
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(t.accent_subtle)
+                                                        .border_1()
+                                                        .border_color(t.accent_border)
+                                                        .font(t.mono_font_spec())
+                                                        .text_size(px(10.))
+                                                        .text_color(t.accent)
+                                                        .child("Snippet"),
+                                                )
                                             })
                                             .child(
                                                 div()
@@ -6552,112 +7069,329 @@ impl Workspace {
         let current_input = self.input.read(cx).as_str().to_owned();
         let has_query = !current_input.is_empty();
         let regex_on = options.mode == SearchMode::Regex;
+        let in_snippet = self.snippet_session.is_some();
+        let snippet_step = self
+            .snippet_session
+            .as_ref()
+            .map(SnippetSession::active_step);
+        let snippet_visuals = self
+            .snippet_session
+            .as_ref()
+            .map(SnippetSession::visual_spans);
 
-        let search_box =
-            div()
-                .flex_1()
-                .min_w(px(200.))
-                .h(px(34.))
-                .pl_2p5()
-                .pr_1()
-                .rounded_md()
-                .bg(t.background)
-                .border_1()
-                .border_color(t.border)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(Icon::Search.element(ICON_SM, t.muted))
-                .child(
-                    div()
-                        .key_context("Search")
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(
-                            text_input("query")
-                                .debug_selector(|| "search-input".into())
-                                .key_context(format!("{DEFAULT_INPUT_CONTEXT} Search").as_str())
-                                .state(self.input.downgrade())
-                                .placeholder("Search…")
-                                .caret_color(t.accent)
-                                .placeholder_color(t.muted)
-                                .font(t.mono_font_spec())
-                                .text_size(t.mono_size)
-                                .line_height(relative(1.35))
-                                .min_w_0()
-                                .w_full()
-                                .whitespace_nowrap()
-                                .overflow_x_scroll(),
-                        ),
-                )
-                .when(has_query, |el| {
-                    el.child(
-                        icon_button(
-                            "clear-search",
-                            Icon::Close,
-                            "Clear search",
-                            None,
-                            ButtonTone::Ghost,
-                            t,
+        let search_wrapper_context = if in_snippet {
+            "Search Snippet"
+        } else {
+            "Search"
+        };
+        let search_input_context = if in_snippet {
+            format!("{DEFAULT_INPUT_CONTEXT} Search Snippet")
+        } else {
+            format!("{DEFAULT_INPUT_CONTEXT} Search")
+        };
+
+        let search_box = div()
+            .flex_1()
+            .min_w(px(200.))
+            .h(px(34.))
+            .pl_2p5()
+            .pr_1()
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(if in_snippet {
+                t.accent_border
+            } else {
+                t.border
+            })
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(Icon::Search.element(ICON_SM, if in_snippet { t.accent } else { t.muted }))
+            .child(
+                div()
+                    .key_context(search_wrapper_context)
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .font(t.mono_font_spec())
+                    .text_size(t.mono_size)
+                    .line_height(relative(1.35))
+                    .child(
+                        text_input("query")
+                            .debug_selector(|| "search-input".into())
+                            .key_context(search_input_context.as_str())
+                            .state(self.input.downgrade())
+                            .placeholder("Search…")
+                            .caret_color(t.accent)
+                            .placeholder_color(t.muted)
+                            .font(t.mono_font_spec())
+                            .text_size(t.mono_size)
+                            .line_height(relative(1.35))
+                            .min_w_0()
+                            .w_full()
+                            .whitespace_nowrap()
+                            .overflow_x_scroll(),
+                    )
+                    .when_some(snippet_visuals, |el, visuals| {
+                        let input_entity = self.input.clone();
+                        let accent = t.accent;
+                        let muted = t.muted;
+                        el.child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    let text = input_entity.read(cx).as_str().to_owned();
+                                    window.with_content_mask(
+                                        Some(ContentMask {
+                                            bounds,
+                                            ..Default::default()
+                                        }),
+                                        |window| {
+                                            for span in &visuals {
+                                                if span.range.end > text.len()
+                                                    || !text.is_char_boundary(span.range.start)
+                                                    || !text.is_char_boundary(span.range.end)
+                                                {
+                                                    continue;
+                                                }
+                                                let utf16 =
+                                                    utf16_range_for_utf8(&text, span.range.clone());
+                                                let Some(rect) =
+                                                    input_entity.update(cx, |state, cx| {
+                                                        state.bounds_for_range(
+                                                            utf16, bounds, window, cx,
+                                                        )
+                                                    })
+                                                else {
+                                                    continue;
+                                                };
+                                                let is_empty = span.range.is_empty();
+                                                match span.kind {
+                                                    SnippetVisualKind::ActivePrimary => {
+                                                        if is_empty {
+                                                            let marker = Bounds::new(
+                                                                rect.origin,
+                                                                size(px(2.), rect.size.height),
+                                                            );
+                                                            window.paint_quad(
+                                                                PaintQuad::new(marker).background(
+                                                                    accent.opacity(0.8),
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            window.paint_quad(
+                                                                PaintQuad::new(rect)
+                                                                    .background(
+                                                                        accent.opacity(0.12),
+                                                                    )
+                                                                    .border_widths(Edges::all(px(
+                                                                        1.,
+                                                                    )))
+                                                                    .border_color(
+                                                                        accent.opacity(0.45),
+                                                                    )
+                                                                    .corner_radii(Corners::all(
+                                                                        px(3.),
+                                                                    )),
+                                                            );
+                                                            let underline = Bounds::new(
+                                                                point(
+                                                                    rect.origin.x,
+                                                                    rect.bottom() - px(2.),
+                                                                ),
+                                                                size(rect.size.width, px(2.)),
+                                                            );
+                                                            window.paint_quad(
+                                                                PaintQuad::new(underline)
+                                                                    .background(
+                                                                        accent.opacity(0.85),
+                                                                    ),
+                                                            );
+                                                        }
+                                                    }
+                                                    SnippetVisualKind::ActiveMirror => {
+                                                        if is_empty {
+                                                            let marker = Bounds::new(
+                                                                rect.origin,
+                                                                size(px(2.), rect.size.height),
+                                                            );
+                                                            window.paint_quad(
+                                                                PaintQuad::new(marker).background(
+                                                                    accent.opacity(0.7),
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            window.paint_quad(
+                                                                PaintQuad::new(rect)
+                                                                    .background(
+                                                                        accent.opacity(0.16),
+                                                                    )
+                                                                    .border_widths(Edges::all(px(
+                                                                        1.,
+                                                                    )))
+                                                                    .border_color(
+                                                                        accent.opacity(0.7),
+                                                                    )
+                                                                    .corner_radii(Corners::all(
+                                                                        px(3.),
+                                                                    )),
+                                                            );
+                                                        }
+                                                    }
+                                                    SnippetVisualKind::InactiveTabstop => {
+                                                        if is_empty {
+                                                            let marker = Bounds::new(
+                                                                rect.origin,
+                                                                size(px(1.5), rect.size.height),
+                                                            );
+                                                            window.paint_quad(
+                                                                PaintQuad::new(marker).background(
+                                                                    muted.opacity(0.45),
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            window.paint_quad(
+                                                                PaintQuad::new(rect)
+                                                                    .background(muted.opacity(0.10))
+                                                                    .border_widths(Edges::all(px(
+                                                                        1.,
+                                                                    )))
+                                                                    .border_color(
+                                                                        muted.opacity(0.38),
+                                                                    )
+                                                                    .corner_radii(Corners::all(
+                                                                        px(3.),
+                                                                    )),
+                                                            );
+                                                        }
+                                                    }
+                                                    SnippetVisualKind::FinalStop => {
+                                                        let marker = Bounds::new(
+                                                            rect.origin,
+                                                            size(px(1.5), rect.size.height),
+                                                        );
+                                                        window.paint_quad(
+                                                            PaintQuad::new(marker)
+                                                                .background(accent.opacity(0.45)),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
                         )
-                        .size(px(24.))
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_search(cx))),
-                    )
-                })
-                .child(toolbar_divider(t))
-                .child(
-                    search_toggle(
-                        "regex",
-                        Icon::Regex,
-                        "Regular expression",
-                        t.shortcut(Command::ToggleRegex),
-                        regex_on,
+                    }),
+            )
+            .when_some(snippet_step, |el, (current, total)| {
+                let next_key = t
+                    .shortcut(Command::NextSnippetPlaceholder)
+                    .unwrap_or_else(|| SharedString::from("Tab"));
+                let prev_key = t
+                    .shortcut(Command::PreviousSnippetPlaceholder)
+                    .unwrap_or_else(|| SharedString::from("⇧Tab"));
+                let exit_key = t
+                    .shortcut(Command::ExitSnippet)
+                    .unwrap_or_else(|| SharedString::from("Esc"));
+                let tip_text = SharedString::from(format!(
+                    "Snippet mode — {next_key} next · {prev_key} prev · {exit_key} exit"
+                ));
+                let tip_theme = t.clone();
+                el.child(
+                    div()
+                        .id("snippet-mode-indicator")
+                        .debug_selector(|| "snippet-mode-indicator".into())
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(t.accent_subtle)
+                        .border_1()
+                        .border_color(t.accent_border)
+                        .font(t.mono_font_spec())
+                        .text_size(px(10.5))
+                        .text_color(t.accent)
+                        .child(format!("Snippet {current}/{total}"))
+                        .tooltip_show_delay(TOOLTIP_DELAY)
+                        .tooltip(move |_window, cx| {
+                            Tooltip::view(tip_text.clone(), None, tip_theme.clone(), cx)
+                        }),
+                )
+            })
+            .when(has_query, |el| {
+                el.child(
+                    icon_button(
+                        "clear-search",
+                        Icon::Close,
+                        "Clear search",
+                        None,
+                        ButtonTone::Ghost,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .size(px(24.))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_search(cx))),
+                )
+            })
+            .child(toolbar_divider(t))
+            .child(
+                search_toggle(
+                    "regex",
+                    Icon::Regex,
+                    "Regular expression",
+                    t.shortcut(Command::ToggleRegex),
+                    regex_on,
+                    t,
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| {
                         this.command(Command::ToggleRegex, window, cx)
-                    })),
+                    }),
+                ),
+            )
+            .child(
+                search_toggle(
+                    "case",
+                    Icon::CaseSensitive,
+                    "Match case",
+                    t.shortcut(Command::ToggleCaseSensitive),
+                    options.case_sensitive,
+                    t,
                 )
-                .child(
-                    search_toggle(
-                        "case",
-                        Icon::CaseSensitive,
-                        "Match case",
-                        t.shortcut(Command::ToggleCaseSensitive),
-                        options.case_sensitive,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.command(Command::ToggleCaseSensitive, window, cx)
-                    })),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.command(Command::ToggleCaseSensitive, window, cx)
+                })),
+            )
+            .child(
+                search_toggle(
+                    "word",
+                    Icon::WholeWord,
+                    "Whole words",
+                    t.shortcut(Command::ToggleWholeWord),
+                    options.whole_word,
+                    t,
                 )
-                .child(
-                    search_toggle(
-                        "word",
-                        Icon::WholeWord,
-                        "Whole words",
-                        t.shortcut(Command::ToggleWholeWord),
-                        options.whole_word,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.command(Command::ToggleWholeWord, window, cx)
-                    })),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.command(Command::ToggleWholeWord, window, cx)
+                })),
+            )
+            .child(
+                search_toggle(
+                    "invert",
+                    Icon::InvertMatch,
+                    "Exclude matches",
+                    t.shortcut(Command::ToggleInvert),
+                    options.invert,
+                    t,
                 )
-                .child(
-                    search_toggle(
-                        "invert",
-                        Icon::InvertMatch,
-                        "Exclude matches",
-                        t.shortcut(Command::ToggleInvert),
-                        options.invert,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.command(Command::ToggleInvert, window, cx)
-                    })),
-                );
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.command(Command::ToggleInvert, window, cx)
+                })),
+            );
 
         let highlight_tooltip = if options.highlight_matches && options.invert {
             "Highlight matches (paused while excluding)"
@@ -7504,24 +8238,269 @@ fn parent_label(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_encoded_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) =
+                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
+        {
+            out.push((hi << 4) | lo);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn parse_open_url(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("file://") {
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else {
+            let slash = rest.find('/')?;
+            let authority = &rest[..slash];
+            if !authority.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            &rest[slash..]
+        };
+        let path_part = path_part.split(['?', '#']).next().unwrap_or(path_part);
+        #[cfg(target_os = "windows")]
+        let path_part = {
+            let bytes = path_part.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                &path_part[1..]
+            } else {
+                path_part
+            }
+        };
+        let decoded = decode_percent_encoded_bytes(path_part);
+        if decoded.is_empty() {
+            return None;
+        }
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(decoded))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(String::from_utf8_lossy(&decoded).into_owned());
+        return Some(path);
+    }
+    if raw.contains("://") {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn resolve_startup_inputs(
+    explicit_inputs: Vec<InputSource>,
+    open_url_paths: Vec<PathBuf>,
+    startup_files: &[String],
+) -> (Vec<InputSource>, bool) {
+    if !explicit_inputs.is_empty() || !open_url_paths.is_empty() {
+        let mut combined = explicit_inputs;
+        combined.extend(open_url_paths.into_iter().map(InputSource::File));
+        return (combined, true);
+    }
+    let startup = startup_files
+        .iter()
+        .map(|path| InputSource::File(PathBuf::from(path)))
+        .collect();
+    (startup, false)
+}
+
+enum OpenUrlsState {
+    BeforeWindow(Vec<PathBuf>),
+    Running(Sender<Message>),
+}
+
+fn cascaded_window_bounds(
+    parent: Bounds<Pixels>,
+    visible: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    let size = visible
+        .map(|visible| parent.size.min(&visible.size))
+        .unwrap_or(parent.size);
+    let mut origin = point(
+        parent.origin.x + NEW_WINDOW_CASCADE_OFFSET,
+        parent.origin.y + NEW_WINDOW_CASCADE_OFFSET,
+    );
+    if let Some(visible) = visible {
+        let max_x = (visible.right() - size.width).max(visible.left());
+        let max_y = (visible.bottom() - size.height).max(visible.top());
+        if origin.x > max_x {
+            origin.x = visible.left();
+        }
+        if origin.y > max_y {
+            origin.y = visible.top();
+        }
+        origin.x = origin.x.clamp(visible.left(), max_x);
+        origin.y = origin.y.clamp(visible.top(), max_y);
+    }
+    Bounds { origin, size }
+}
+
+fn workspace_window_options(config: &Config, parent: Option<&Window>, cx: &App) -> WindowOptions {
+    let default_size = size(px(config.window.width), px(config.window.height));
+    let (display_id, window_bounds) = if let Some(parent) = parent {
+        let display = parent.display(cx);
+        let display_id = display.as_ref().map(|display| display.id());
+        let visible = display.as_ref().map(|display| display.visible_bounds());
+        let bounds = match parent.window_bounds() {
+            WindowBounds::Windowed(parent_bounds)
+                if parent_bounds.size.width > px(0.) && parent_bounds.size.height > px(0.) =>
+            {
+                WindowBounds::Windowed(cascaded_window_bounds(parent_bounds, visible))
+            }
+            WindowBounds::Maximized(restored) => {
+                let target_size = if restored.size.width > px(0.) && restored.size.height > px(0.) {
+                    restored.size
+                } else {
+                    default_size
+                };
+                WindowBounds::Maximized(Bounds::centered(display_id, target_size, cx))
+            }
+            WindowBounds::Fullscreen(restored) => {
+                let target_size = if restored.size.width > px(0.) && restored.size.height > px(0.) {
+                    restored.size
+                } else {
+                    default_size
+                };
+                WindowBounds::Windowed(Bounds::centered(display_id, target_size, cx))
+            }
+            WindowBounds::Windowed(_) => {
+                WindowBounds::Windowed(Bounds::centered(display_id, default_size, cx))
+            }
+        };
+        (display_id, bounds)
+    } else {
+        let centered = Bounds::centered(None, default_size, cx);
+        let bounds = if config.window.maximized {
+            WindowBounds::Maximized(centered)
+        } else {
+            WindowBounds::Windowed(centered)
+        };
+        (None, bounds)
+    };
+    WindowOptions {
+        window_bounds: Some(window_bounds),
+        display_id,
+        window_min_size: Some(size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(config.window.title.clone().into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(16.))),
+        }),
+        ..Default::default()
+    }
+}
+
+fn open_workspace_window(
+    config: Config,
+    launch: WindowLaunch,
+    options: WindowOptions,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<Workspace>> {
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| Workspace::new_with_launch(config, launch, window, cx))
+    })
+}
+
+fn spawn_new_workspace_window(
+    config: Config,
+    launch: WindowLaunch,
+    options: WindowOptions,
+    cx: &mut App,
+) {
+    // Opening a native window synchronously inside a key/menu callback can
+    // re-enter GPUI window activation/platform locks while the current window
+    // is borrowed. Schedule creation on the next foreground turn.
+    cx.spawn(async move |cx| {
+        cx.update(move |cx| {
+            if let Err(error) = open_workspace_window(config, launch, options, cx) {
+                eprintln!("Cannot open window: {error}");
+            } else {
+                cx.activate(true);
+            }
+        });
+    })
+    .detach();
+}
+
+fn register_global_actions(config: Config, cx: &mut App) {
+    cx.on_action(move |action: &Execute, cx| match action.command {
+        Command::Quit => cx.quit(),
+        Command::NewWindow => {
+            let options = workspace_window_options(&config, None, cx);
+            spawn_new_workspace_window(
+                config.clone(),
+                WindowLaunch::NewWindow {
+                    recent: None,
+                    results_height: None,
+                    zoom_percent: None,
+                },
+                options,
+                cx,
+            );
+        }
+        _ => {}
+    });
+}
+
 pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
     let bindings = keybindings(&config)?;
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx: &mut App| {
-            // GPUI CE 0.3.0 invokes this callback while holding the macOS
-            // platform mutex. Opening a native window here takes that mutex
-            // again. Schedule startup after the launch callback has returned.
-            cx.spawn(async move |cx| {
-                cx.update(move |cx| {
-                    cx.bind_keys(text_input_default_bindings());
-                    cx.bind_keys(bindings);
-                    cx.on_action(|action: &Execute, cx| {
-                        if action.command == Command::Quit {
-                            cx.quit();
-                        }
-                    });
-                    cx.set_menus([Menu::new("Nox").items([
+    let open_urls_state = Arc::new(Mutex::new(OpenUrlsState::BeforeWindow(Vec::new())));
+    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    {
+        let open_urls_state = Arc::clone(&open_urls_state);
+        app.on_open_urls(move |urls| {
+            let paths: Vec<PathBuf> = urls.iter().filter_map(|url| parse_open_url(url)).collect();
+            if paths.is_empty() {
+                return;
+            }
+            let mut state = open_urls_state.lock().unwrap();
+            match &mut *state {
+                OpenUrlsState::BeforeWindow(pending) => pending.extend(paths),
+                OpenUrlsState::Running(sender) => {
+                    let _ = sender.send(Message::OpenExternalPaths(paths));
+                }
+            }
+        });
+    }
+    app.run(move |cx: &mut App| {
+        // GPUI CE 0.3.0 invokes this callback while holding the macOS
+        // platform mutex. Opening a native window here takes that mutex
+        // again. Schedule startup after the launch callback has returned.
+        cx.spawn(async move |cx| {
+            cx.update(move |cx| {
+                cx.bind_keys(text_input_default_bindings());
+                cx.bind_keys(bindings);
+                register_global_actions(config.clone(), cx);
+                cx.set_menus([
+                    Menu::new("Nox").items([
                         MenuItem::os_submenu("Services", SystemMenuType::Services),
                         MenuItem::separator(),
                         MenuItem::action(
@@ -7530,38 +8509,45 @@ pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
                                 command: Command::Quit,
                             },
                         ),
-                    ])]);
-                    let bounds = Bounds::centered(
-                        None,
-                        size(px(config.window.width), px(config.window.height)),
-                        cx,
-                    );
-                    let bounds = if config.window.maximized {
-                        WindowBounds::Maximized(bounds)
-                    } else {
-                        WindowBounds::Windowed(bounds)
-                    };
-                    let options = WindowOptions {
-                        window_bounds: Some(bounds),
-                        window_min_size: Some(size(px(640.), px(480.))),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(config.window.title.clone().into()),
-                            appears_transparent: true,
-                            traffic_light_position: Some(point(px(14.), px(16.))),
-                        }),
-                        ..Default::default()
-                    };
-                    if let Err(error) = cx.open_window(options, |window, cx| {
-                        cx.new(|cx| Workspace::new_with_inputs(config, inputs, window, cx))
-                    }) {
-                        eprintln!("Cannot open window: {error}");
-                        cx.quit();
+                    ]),
+                    Menu::new("File").items([MenuItem::action(
+                        "New Window",
+                        Execute {
+                            command: Command::NewWindow,
+                        },
+                    )]),
+                ]);
+                let options = workspace_window_options(&config, None, cx);
+                let (sender, receiver) = mpsc::channel();
+                let launch_url_paths = {
+                    let mut state = open_urls_state.lock().unwrap();
+                    match std::mem::replace(&mut *state, OpenUrlsState::Running(sender.clone())) {
+                        OpenUrlsState::BeforeWindow(paths) => paths,
+                        OpenUrlsState::Running(_) => Vec::new(),
                     }
-                    cx.activate(true);
-                });
-            })
-            .detach();
-        });
+                };
+                let (startup_inputs, explicit_launch) =
+                    resolve_startup_inputs(inputs, launch_url_paths, &config.files.startup);
+                if let Err(error) = cx.open_window(options, |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::new_with_launch_and_channel(
+                            config,
+                            WindowLaunch::Initial(startup_inputs),
+                            explicit_launch,
+                            (sender, receiver),
+                            window,
+                            cx,
+                        )
+                    })
+                }) {
+                    eprintln!("Cannot open window: {error}");
+                    cx.quit();
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
+    });
     Ok(())
 }
 
@@ -8441,7 +9427,8 @@ mod tests {
         config.search.presets = vec![
             config::Preset {
                 name: "Errors".into(),
-                pattern: "error|fatal|panic".into(),
+                pattern: Some("error|fatal|panic".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -8450,7 +9437,8 @@ mod tests {
             },
             config::Preset {
                 name: "Warnings".into(),
-                pattern: "warn".into(),
+                pattern: Some("warn".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -8459,7 +9447,8 @@ mod tests {
             },
             config::Preset {
                 name: "Requests".into(),
-                pattern: "GET|POST|PUT|DELETE".into(),
+                pattern: Some("GET|POST|PUT|DELETE".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -8468,7 +9457,8 @@ mod tests {
             },
             config::Preset {
                 name: "HTTP 5xx Errors".into(),
-                pattern: "HTTP 5\\d\\d".into(),
+                pattern: Some("HTTP 5\\d\\d".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -8477,7 +9467,8 @@ mod tests {
             },
             config::Preset {
                 name: "Auth Errors".into(),
-                pattern: "401|403|unauthorized".into(),
+                pattern: Some("401|403|unauthorized".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: false,
                 match_case: PresetToggle::Leave,
@@ -8621,7 +9612,9 @@ mod tests {
             assert!(!view.show_presets);
             assert_eq!(
                 view.tabs[0].query,
-                view.config.search.presets[expected_second_index].pattern
+                view.config.search.presets[expected_second_index]
+                    .pattern_str()
+                    .unwrap()
             );
         });
 
@@ -8701,7 +9694,8 @@ mod tests {
         config.search.presets = vec![
             config::Preset {
                 name: "Errors".into(),
-                pattern: "ERROR".into(),
+                pattern: Some("ERROR".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -8710,7 +9704,8 @@ mod tests {
             },
             config::Preset {
                 name: "Port request".into(),
-                pattern: "GET .* port PORT_NUMBER".into(),
+                pattern: Some("GET .* port PORT_NUMBER".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: false,
                 match_case: PresetToggle::Leave,
@@ -8719,7 +9714,8 @@ mod tests {
             },
             config::Preset {
                 name: "Unicode user".into(),
-                pattern: "user=שלום_NAME!".into(),
+                pattern: Some("user=שלום_NAME!".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -8855,7 +9851,8 @@ mod tests {
         config.search.presets = vec![
             config::Preset {
                 name: "Port request".into(),
-                pattern: "GET .* port 8080".into(),
+                pattern: Some("GET .* port 8080".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -8864,7 +9861,8 @@ mod tests {
             },
             config::Preset {
                 name: "Empty select".into(),
-                pattern: "warn".into(),
+                pattern: Some("warn".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -15202,7 +16200,8 @@ mod tests {
         config.files.restore_session = false;
         config.search.presets.push(config::Preset {
             name: "HTTP 5xx Errors".into(),
-            pattern: "HTTP 5\\d\\d".into(),
+            pattern: Some("HTTP 5\\d\\d".into()),
+            snippet: None,
             mode: SearchMode::Regex,
             highlight_match: true,
             match_case: PresetToggle::Leave,
@@ -15211,7 +16210,8 @@ mod tests {
         });
         config.search.presets.push(config::Preset {
             name: "Auth Errors".into(),
-            pattern: "401|403".into(),
+            pattern: Some("401|403".into()),
+            snippet: None,
             mode: SearchMode::Regex,
             highlight_match: true,
             match_case: PresetToggle::Leave,
@@ -16589,7 +17589,8 @@ mod tests {
         config.search.presets = vec![
             config::Preset {
                 name: "Errors".into(),
-                pattern: "ERROR|FATAL".into(),
+                pattern: Some("ERROR|FATAL".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: false,
                 match_case: PresetToggle::Leave,
@@ -16598,7 +17599,8 @@ mod tests {
             },
             config::Preset {
                 name: "SpecialWarn".into(),
-                pattern: literal_special.into(),
+                pattern: Some(literal_special.into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: false,
                 match_case: PresetToggle::Leave,
@@ -16607,7 +17609,8 @@ mod tests {
             },
             config::Preset {
                 name: "DebugTag".into(),
-                pattern: "DEBUG".into(),
+                pattern: Some("DEBUG".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -16616,7 +17619,8 @@ mod tests {
             },
             config::Preset {
                 name: "Empty".into(),
-                pattern: String::new(),
+                pattern: Some(String::new()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -16809,7 +17813,8 @@ mod tests {
         config.search.presets = vec![
             config::Preset {
                 name: "Port".into(),
-                pattern: "port=PORT_NUM".into(),
+                pattern: Some("port=PORT_NUM".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: false,
                 match_case: PresetToggle::Leave,
@@ -16818,7 +17823,8 @@ mod tests {
             },
             config::Preset {
                 name: "LiteralHost".into(),
-                pattern: "[שלום] host=<HOST.NAME>".into(),
+                pattern: Some("[שלום] host=<HOST.NAME>".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: false,
                 match_case: PresetToggle::Leave,
@@ -16827,7 +17833,8 @@ mod tests {
             },
             config::Preset {
                 name: "BadSelect".into(),
-                pattern: "WARN".into(),
+                pattern: Some("WARN".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -17498,7 +18505,8 @@ mod tests {
         config.search.presets = vec![
             config::Preset {
                 name: "AnyError".into(),
-                pattern: "err".into(),
+                pattern: Some("err".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -17507,7 +18515,8 @@ mod tests {
             },
             config::Preset {
                 name: "ExactErrWord".into(),
-                pattern: "err".into(),
+                pattern: Some("err".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::On,
@@ -17516,7 +18525,8 @@ mod tests {
             },
             config::Preset {
                 name: "RegexRelaxed".into(),
-                pattern: "err|warn".into(),
+                pattern: Some("err|warn".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: true,
                 match_case: PresetToggle::Off,
@@ -17525,7 +18535,8 @@ mod tests {
             },
             config::Preset {
                 name: "KeepCaseForceWord".into(),
-                pattern: "warn".into(),
+                pattern: Some("warn".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Leave,
@@ -17647,7 +18658,8 @@ mod tests {
         config.search.presets = vec![
             config::Preset {
                 name: "LitExact".into(),
-                pattern: "ERROR".into(),
+                pattern: Some("ERROR".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: false,
                 match_case: PresetToggle::On,
@@ -17656,7 +18668,8 @@ mod tests {
             },
             config::Preset {
                 name: "LitRelaxed".into(),
-                pattern: "warn".into(),
+                pattern: Some("warn".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: true,
                 match_case: PresetToggle::Off,
@@ -17665,7 +18678,8 @@ mod tests {
             },
             config::Preset {
                 name: "RegexWordCase".into(),
-                pattern: "GET|POST".into(),
+                pattern: Some("GET|POST".into()),
+                snippet: None,
                 mode: SearchMode::Regex,
                 highlight_match: true,
                 match_case: PresetToggle::On,
@@ -17674,7 +18688,8 @@ mod tests {
             },
             config::Preset {
                 name: "SelectLiteral".into(),
-                pattern: "[שלום] host=<HOST.NAME>".into(),
+                pattern: Some("[שלום] host=<HOST.NAME>".into()),
+                snippet: None,
                 mode: SearchMode::Literal,
                 highlight_match: false,
                 match_case: PresetToggle::On,
@@ -17833,5 +18848,1068 @@ mod tests {
             );
             assert_eq!(view.tabs[0].results.matches, vec![2, 3, 9]);
         });
+    }
+
+    #[gpui::test]
+    fn snippet_preset_main_thread_linked_mirrors_tab_to_final_stop_and_search(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets = vec![config::Preset {
+            name: "main thread".into(),
+            pattern: None,
+            snippet: Some(r"\d{3}\s+${1:PID} $1$0".into()),
+            mode: SearchMode::Regex,
+            highlight_match: true,
+            match_case: PresetToggle::Leave,
+            whole_word: PresetToggle::Leave,
+            select_text: None,
+        }];
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippet-main-thread.log");
+        std::fs::write(
+            &path,
+            "100 1234 9999 worker\n200 4201 4201 main thread\n300 4201 1111 other\n",
+        )
+        .unwrap();
+
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        view.update(cx, |view, _| view.tabs[0].log = Some(log));
+        cx.run_until_parked();
+
+        let selected_range = |input: &Entity<EditableTextState>,
+                              window: &mut Window,
+                              cx: &mut Context<Workspace>| {
+            input
+                .update(cx, |state, cx| state.selected_text_range(false, window, cx))
+                .expect("selection range")
+                .range
+        };
+
+        // Open presets dropdown and verify the Snippet badge is rendered.
+        view.update_in(cx, |view, window, cx| view.toggle_presets(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-snippet-0").is_some());
+
+        // Apply "main thread" via Enter in Presets dropdown.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("snippet-mode-indicator").is_some());
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.snippet_session.is_some());
+            assert!(view.input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(view.input.read(cx).as_str(), r"\d{3}\s+PID PID");
+            assert_eq!(selected_range(&view.input, window, cx), 8..11);
+            // Search is deferred until Enter.
+            assert!(view.tabs[0].query.is_empty());
+        });
+
+        // Type "4242": both primary and mirror update live.
+        cx.simulate_input("4242");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(view.input.read(cx).as_str(), r"\d{3}\s+4242 4242");
+        });
+
+        // Backspace twice and type "01": mirrors stay synchronized.
+        cx.simulate_keystrokes("backspace backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(view.input.read(cx).as_str(), r"\d{3}\s+42 42");
+        });
+        cx.simulate_input("01");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(view.input.read(cx).as_str(), r"\d{3}\s+4201 4201");
+        });
+
+        // Press Tab: jumps to explicit $0 (end of string) and exits snippet mode while keeping focus.
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("snippet-mode-indicator").is_none());
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.snippet_session.is_none());
+            assert!(view.input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(view.input.read(cx).as_str(), r"\d{3}\s+4201 4201");
+            assert_eq!(selected_range(&view.input, window, cx), 17..17);
+        });
+
+        // Press Enter: runs search and matches only line 1 ("200 4201 4201 main thread").
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].query, r"\d{3}\s+4201 4201");
+            assert_eq!(view.tabs[0].results.matches, vec![1]);
+        });
+    }
+
+    #[gpui::test]
+    fn snippet_preset_multi_tabstop_navigation_shift_tab_wrap_and_nested_placeholders(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets = vec![
+            config::Preset {
+                name: "ThreeStops".into(),
+                pattern: None,
+                snippet: Some("${2:second} ${1:first} ${3:third}$0".into()),
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+            config::Preset {
+                name: "Nested".into(),
+                pattern: None,
+                snippet: Some("prefix ${1:another ${2:placeholder}} suffix$0".into()),
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+            config::Preset {
+                name: "NestedMirrored".into(),
+                pattern: None,
+                snippet: Some("${1:foo ${2:bar}} -> $1$0".into()),
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+        ];
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippet-nav.log");
+        std::fs::write(&path, "prefix another value suffix\nfoo baz -> foo baz\n").unwrap();
+
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        view.update(cx, |view, _| view.tabs[0].log = Some(log));
+        cx.run_until_parked();
+
+        let selected_text =
+            |view: &Workspace, window: &mut Window, cx: &mut Context<Workspace>| -> String {
+                let text = view.input.read(cx).as_str().to_owned();
+                let sel = view
+                    .input
+                    .update(cx, |state, cx| state.selected_text_range(false, window, cx))
+                    .expect("selection");
+                let range = utf8_range_for_utf16(&text, sel.range);
+                text[range].to_owned()
+            };
+
+        // 1. Out-of-order stops + Shift-Tab wrap-around ($1 -> $3 -> $2 -> $1) + Tab ($1 -> $2 -> $3 -> $0).
+        view.update_in(cx, |view, window, cx| view.apply_preset(0, window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "first");
+        });
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "third");
+        });
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "second");
+        });
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "first");
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "second");
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "third");
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.snippet_session.is_none()));
+
+        // 2a. Nested placeholders: keep outer, Tab into $2, replace with "value", Shift-Tab selects "another value".
+        view.update_in(cx, |view, window, cx| view.apply_preset(1, window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "another placeholder");
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "placeholder");
+        });
+        cx.simulate_input("value");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(selected_text(view, window, cx), "another value");
+        });
+
+        // 2b. Nested placeholders: overwrite outer -> $2 is dropped, Tab exits straight to $0.
+        view.update_in(cx, |view, window, cx| view.apply_preset(1, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("custom");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(view.input.read(cx).as_str(), "prefix custom suffix");
+        });
+
+        // 3. Nested placeholder inside mirrored tabstop: edit $2 syncs mirror $1.
+        view.update_in(cx, |view, window, cx| view.apply_preset(2, window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.simulate_input("baz");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "foo baz -> foo baz");
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(view.tabs[0].results.matches, vec![1]);
+        });
+    }
+
+    #[gpui::test]
+    fn snippet_preset_escape_keeps_expanded_text_jumps_to_explicit_zero_and_context_beats_search(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        // Put `Snippet` escape BEFORE `Search` escape to prove specificity beats declaration order.
+        config.keyboard.bindings.retain(|b| {
+            !(b.keys == "escape"
+                && matches!(
+                    b.context,
+                    config::KeyContext::Search | config::KeyContext::Snippet
+                ))
+        });
+        config.keyboard.bindings.push(config::Binding {
+            keys: "escape".into(),
+            context: config::KeyContext::Snippet,
+            action: Command::ExitSnippet,
+        });
+        config.keyboard.bindings.push(config::Binding {
+            keys: "escape".into(),
+            context: config::KeyContext::Search,
+            action: Command::FocusLog,
+        });
+        config.search.presets = vec![
+            config::Preset {
+                name: "ExplicitZero".into(),
+                pattern: None,
+                snippet: Some("foo($1) mid$0 bar(${2:baz})".into()),
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+            config::Preset {
+                name: "ImplicitZero".into(),
+                pattern: None,
+                snippet: Some("id=${1:123} tag=${2:abc}".into()),
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+        ];
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippet-escape.log");
+        std::fs::write(&path, "foo(hi) mid bar(baz)\nid=99 tag=abc\n").unwrap();
+
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        view.update(cx, |view, _| view.tabs[0].log = Some(log));
+        cx.run_until_parked();
+
+        let caret_offset = |view: &Workspace,
+                            window: &mut Window,
+                            cx: &mut Context<Workspace>|
+         -> std::ops::Range<usize> {
+            let text = view.input.read(cx).as_str().to_owned();
+            let sel = view
+                .input
+                .update(cx, |state, cx| state.selected_text_range(false, window, cx))
+                .expect("selection");
+            utf8_range_for_utf16(&text, sel.range)
+        };
+
+        // 1. Explicit $0: type "hi" in $1, press Escape -> keeps expanded text ("foo(hi) mid bar(baz)"),
+        //    jumps caret to explicit $0 (offset 11, right after "mid"), stays focused in Search.
+        view.update_in(cx, |view, window, cx| view.apply_preset(0, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("hi");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.snippet_session.is_none());
+            assert!(view.input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(view.input.read(cx).as_str(), "foo(hi) mid bar(baz)");
+            assert_eq!(caret_offset(view, window, cx), 11..11);
+        });
+
+        // Second Escape now triggers `Search`'s `focus_log`.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.input.read(cx).focus_handle(cx).is_focused(window));
+            assert!(view.focus.is_focused(window));
+        });
+
+        // 2. Implicit $0 (no explicit $0): Escape keeps expanded defaults and collapses selection in place.
+        view.update_in(cx, |view, window, cx| view.apply_preset(1, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("99");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.snippet_session.is_none());
+            assert!(view.input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(view.input.read(cx).as_str(), "id=99 tag=abc");
+            assert_eq!(caret_offset(view, window, cx), 5..5);
+        });
+
+        // 3. Moving caret outside the active placeholder via Left arrow exits snippet mode cleanly.
+        view.update_in(cx, |view, window, cx| view.apply_preset(1, window, cx));
+        cx.run_until_parked();
+        // First Left collapses selection to start of "123" (still inside active span).
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.snippet_session.is_some()));
+        // Second Left steps strictly before "123" (outside active span) -> exits snippet mode.
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(view.input.read(cx).as_str(), "id=123 tag=abc");
+        });
+    }
+
+    #[gpui::test]
+    fn snippet_preset_append_in_regex_mode_and_select_text_warning(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets = vec![
+            config::Preset {
+                name: "main thread".into(),
+                pattern: None,
+                snippet: Some(r"\d{3}\s+${1:PID} $1$0".into()),
+                mode: SearchMode::Regex,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+            config::Preset {
+                name: "WarnSnippet".into(),
+                pattern: None,
+                snippet: Some("pid=${1:100}$0".into()),
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: Some("100".into()),
+            },
+        ];
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippet-append.log");
+        std::fs::write(
+            &path,
+            "ERROR boot\n200 777 777 ok\npid=555 done\n200 777 888 nope\n",
+        )
+        .unwrap();
+
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        view.update(cx, |view, _| view.tabs[0].log = Some(log));
+        cx.run_until_parked();
+
+        // Start with active Regex search "ERROR".
+        view.update(cx, |view, cx| {
+            view.tabs[0].options.mode = SearchMode::Regex;
+            view.set_search_input_silently("ERROR", None, cx);
+            view.start_search(0, cx);
+        });
+        cx.run_until_parked();
+
+        // Append snippet preset 0 onto "ERROR".
+        view.update_in(cx, |view, window, cx| view.append_preset(0, window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(view.input.read(cx).as_str(), r"ERROR|\d{3}\s+PID PID");
+        });
+
+        // Type "777" and hit Enter: mirrors sync after append offset and search matches lines 0 & 1.
+        cx.simulate_input("777");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), r"ERROR|\d{3}\s+777 777");
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(view.tabs[0].results.matches, vec![0, 1]);
+        });
+
+        // Open presets dropdown and verify warning icon appears for snippet preset with `select_text`.
+        view.update_in(cx, |view, window, cx| view.toggle_presets(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-warning-0").is_none());
+        assert!(cx.debug_bounds("preset-warning-1").is_some());
+
+        // Applying it warns in status bar, ignores `select_text`, and still enters snippet mode.
+        view.update_in(cx, |view, window, cx| view.apply_preset(1, window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(view.input.read(cx).as_str(), "pid=100");
+            let status = view.status.as_ref().expect("warning status expected");
+            assert_eq!(status.tone, StatusTone::Warning);
+            assert!(status.text.contains("select_text"));
+        });
+        cx.simulate_input("555");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+        });
+    }
+
+    #[test]
+    fn parse_open_url_decodes_file_urls_and_ignores_non_file_schemes() {
+        assert_eq!(
+            parse_open_url("file:///tmp/app.log"),
+            Some(PathBuf::from("/tmp/app.log"))
+        );
+        assert_eq!(
+            parse_open_url("file://localhost/tmp/my%20logs/a%20%231%3Fv=2.log"),
+            Some(PathBuf::from("/tmp/my logs/a #1?v=2.log"))
+        );
+        assert_eq!(
+            parse_open_url("file:///tmp/caf%C3%A9.log?line=10#top"),
+            Some(PathBuf::from("/tmp/café.log"))
+        );
+        assert_eq!(
+            parse_open_url("/tmp/plain.log"),
+            Some(PathBuf::from("/tmp/plain.log"))
+        );
+        assert_eq!(parse_open_url("https://example.com/app.log"), None);
+        assert_eq!(parse_open_url("file://remote-host/share/app.log"), None);
+        assert_eq!(parse_open_url(""), None);
+    }
+
+    #[test]
+    fn resolve_startup_inputs_prefers_explicit_and_open_urls_over_config_startup() {
+        let startup = vec!["startup.log".to_string()];
+
+        let (cli_only, explicit) = resolve_startup_inputs(
+            vec![InputSource::File(PathBuf::from("a.log"))],
+            Vec::new(),
+            &startup,
+        );
+        assert!(explicit);
+        assert_eq!(cli_only.len(), 1);
+        assert!(matches!(&cli_only[0], InputSource::File(p) if p == Path::new("a.log")));
+
+        let (urls_only, explicit) = resolve_startup_inputs(
+            Vec::new(),
+            vec![PathBuf::from("u1.log"), PathBuf::from("u2.log")],
+            &startup,
+        );
+        assert!(explicit);
+        assert_eq!(urls_only.len(), 2);
+        assert!(matches!(&urls_only[0], InputSource::File(p) if p == Path::new("u1.log")));
+        assert!(matches!(&urls_only[1], InputSource::File(p) if p == Path::new("u2.log")));
+
+        let (combined, explicit) = resolve_startup_inputs(
+            vec![InputSource::File(PathBuf::from("cli.log"))],
+            vec![PathBuf::from("url.log")],
+            &startup,
+        );
+        assert!(explicit);
+        assert_eq!(combined.len(), 2);
+        assert!(matches!(&combined[0], InputSource::File(p) if p == Path::new("cli.log")));
+        assert!(matches!(&combined[1], InputSource::File(p) if p == Path::new("url.log")));
+
+        let (fallback, explicit) = resolve_startup_inputs(Vec::new(), Vec::new(), &startup);
+        assert!(!explicit);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(&fallback[0], InputSource::File(p) if p == Path::new("startup.log")));
+
+        let (empty, explicit) = resolve_startup_inputs(Vec::new(), Vec::new(), &[]);
+        assert!(!explicit);
+        assert!(empty.is_empty());
+    }
+
+    #[gpui::test]
+    fn opening_multiple_logs_opens_all_and_immediately_discards_saved_session_while_empty_launch_restores_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("session.json");
+        let old1 = dir.path().join("old1.log");
+        let old2 = dir.path().join("old2.log");
+        let new1 = dir.path().join("new1.log");
+        let new2 = dir.path().join("new2.log");
+        let new3 = dir.path().join("new3.log");
+        for (path, content) in [
+            (&old1, "old1 line0\nold1 line1\n"),
+            (&old2, "old2 line0\nold2 line1\n"),
+            (&new1, "new1 line0\n"),
+            (&new2, "new2 line0\n"),
+            (&new3, "new3 line0\n"),
+        ] {
+            std::fs::write(path, content).unwrap();
+        }
+        let old1_canon = old1.canonicalize().unwrap_or_else(|_| old1.clone());
+        let old2_canon = old2.canonicalize().unwrap_or_else(|_| old2.clone());
+        let new1_canon = new1.canonicalize().unwrap_or_else(|_| new1.clone());
+        let new2_canon = new2.canonicalize().unwrap_or_else(|_| new2.clone());
+        let new3_canon = new3.canonicalize().unwrap_or_else(|_| new3.clone());
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_file.display().to_string());
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let initial_session = Session {
+            version: 1,
+            active: 1,
+            tabs: vec![
+                SavedTab {
+                    path: old1_canon.clone(),
+                    query: "FIRST".into(),
+                    options: config.search.clone(),
+                    bookmarks: BTreeSet::new(),
+                    selected: 0,
+                    follow: false,
+                },
+                SavedTab {
+                    path: old2_canon.clone(),
+                    query: "SECOND".into(),
+                    options: config.search.clone(),
+                    bookmarks: BTreeSet::from([1]),
+                    selected: 1,
+                    follow: false,
+                },
+            ],
+            recent: vec![old2_canon.clone(), old1_canon.clone()],
+            results_height: Some(333.0),
+            zoom_percent: Some(120),
+        };
+        initial_session.save(&state_file).unwrap();
+
+        // 1. Opening with no log files restores the last saved session.
+        let (restored_view, vcx1) =
+            cx.add_window_view(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        vcx1.run_until_parked();
+        restored_view.read_with(vcx1, |view, cx| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![old1_canon.clone(), old2_canon.clone()]);
+            assert_eq!(view.active, 1);
+            assert_eq!(view.input.read(cx).as_str(), "SECOND");
+            assert!(view.tabs[1].bookmarks.contains(&1));
+            assert_eq!(view.results_height, 333.0);
+            assert_eq!(view.zoom_percent, 120);
+        });
+
+        // 2. Opening with multiple log files opens all of them and immediately discards the saved session.
+        let (multi_view, vcx2) = cx.add_window_view(|window, cx| {
+            Workspace::new(
+                config.clone(),
+                vec![new1.clone(), new2.clone(), new3.clone()],
+                window,
+                cx,
+            )
+        });
+        vcx2.run_until_parked();
+        multi_view.read_with(vcx2, |view, cx| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![new1_canon.clone(), new2_canon.clone(), new3_canon.clone()]
+            );
+            assert_eq!(view.input.read(cx).as_str(), "");
+        });
+
+        // Even before a clean quit, session.json on disk already reflects the new tabs.
+        let persisted = Session::load(&state_file, &config).unwrap();
+        let persisted_paths: Vec<PathBuf> = persisted.tabs.into_iter().map(|t| t.path).collect();
+        assert_eq!(
+            persisted_paths,
+            vec![new1_canon.clone(), new2_canon.clone(), new3_canon.clone()]
+        );
+
+        // 3. A subsequent empty launch restores the newly opened logs, not the discarded session.
+        let (next_view, vcx3) =
+            cx.add_window_view(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        vcx3.run_until_parked();
+        next_view.read_with(vcx3, |view, _| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![new1_canon, new2_canon, new3_canon]);
+        });
+    }
+
+    #[gpui::test]
+    fn launch_open_urls_after_window_creation_replaces_restored_session_and_later_open_urls_append(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("session.json");
+        let old = dir.path().join("old.log");
+        let new1 = dir.path().join("new1.log");
+        let new2 = dir.path().join("new2.log");
+        let extra = dir.path().join("extra.log");
+        for path in [&old, &new1, &new2, &extra] {
+            std::fs::write(path, "line\n").unwrap();
+        }
+        let old_canon = old.canonicalize().unwrap_or_else(|_| old.clone());
+        let new1_canon = new1.canonicalize().unwrap_or_else(|_| new1.clone());
+        let new2_canon = new2.canonicalize().unwrap_or_else(|_| new2.clone());
+        let extra_canon = extra.canonicalize().unwrap_or_else(|_| extra.clone());
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_file.display().to_string());
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let initial_session = Session {
+            version: 1,
+            active: 0,
+            tabs: vec![SavedTab {
+                path: old_canon.clone(),
+                query: "OLD_QUERY".into(),
+                options: config.search.clone(),
+                bookmarks: BTreeSet::new(),
+                selected: 0,
+                follow: false,
+            }],
+            recent: vec![old_canon.clone()],
+            results_height: None,
+            zoom_percent: None,
+        };
+        initial_session.save(&state_file).unwrap();
+
+        // Simulate macOS delivering openURLs immediately after launch created the restored window.
+        let (sender, receiver) = mpsc::channel();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_channel(
+                config.clone(),
+                Vec::new(),
+                false,
+                (sender.clone(), receiver),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, cx| {
+            assert_eq!(view.tabs.len(), 1);
+            assert_eq!(view.tabs[0].path, old_canon);
+            assert_eq!(view.input.read(cx).as_str(), "OLD_QUERY");
+        });
+
+        sender
+            .send(Message::OpenExternalPaths(vec![new1.clone(), new2.clone()]))
+            .unwrap();
+        view.update(vcx, |view, cx| view.tick(cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, cx| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![new1_canon.clone(), new2_canon.clone()]);
+            assert_eq!(view.input.read(cx).as_str(), "");
+        });
+        let persisted = Session::load(&state_file, &config).unwrap();
+        let persisted_paths: Vec<PathBuf> = persisted.tabs.into_iter().map(|t| t.path).collect();
+        assert_eq!(
+            persisted_paths,
+            vec![new1_canon.clone(), new2_canon.clone()]
+        );
+
+        // A later external open appends to the running window instead of discarding open tabs.
+        sender
+            .send(Message::OpenExternalPaths(vec![extra.clone()]))
+            .unwrap();
+        view.update(vcx, |view, cx| view.tick(cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, _| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![new1_canon, new2_canon, extra_canon.clone()]);
+        });
+
+        // Once the user interacts with a restored session, external opens append rather than replace.
+        initial_session.save(&state_file).unwrap();
+        let (sender2, receiver2) = mpsc::channel();
+        let (interacted_view, vcx2) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_channel(
+                config.clone(),
+                Vec::new(),
+                false,
+                (sender2.clone(), receiver2),
+                window,
+                cx,
+            )
+        });
+        vcx2.run_until_parked();
+        interacted_view.update(vcx2, |view, cx| view.switch(0, cx));
+        sender2
+            .send(Message::OpenExternalPaths(vec![extra]))
+            .unwrap();
+        interacted_view.update(vcx2, |view, cx| view.tick(cx));
+        vcx2.run_until_parked();
+        interacted_view.read_with(vcx2, |view, _| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![old_canon, extra_canon]);
+        });
+    }
+
+    #[test]
+    fn cascaded_window_bounds_offsets_wraps_and_clamps_to_visible_display() {
+        let visible = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(1920.), px(1055.)),
+        };
+
+        // Normal cascade shifts origin down-right by NEW_WINDOW_CASCADE_OFFSET.
+        let parent = Bounds {
+            origin: point(px(200.), px(100.)),
+            size: size(px(1280.), px(850.)),
+        };
+        assert_eq!(
+            cascaded_window_bounds(parent, Some(visible)),
+            Bounds {
+                origin: point(
+                    px(200.) + NEW_WINDOW_CASCADE_OFFSET,
+                    px(100.) + NEW_WINDOW_CASCADE_OFFSET,
+                ),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+
+        // Near the bottom-right edge wraps cleanly back to the display's top-left origin.
+        let near_edge = Bounds {
+            origin: point(px(630.), px(220.)),
+            size: size(px(1280.), px(850.)),
+        };
+        assert_eq!(
+            cascaded_window_bounds(near_edge, Some(visible)),
+            Bounds {
+                origin: point(px(0.), px(25.)),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+
+        // Works with negative / offset secondary display coordinates.
+        let left_display = Bounds {
+            origin: point(px(-1920.), px(0.)),
+            size: size(px(1920.), px(1080.)),
+        };
+        let on_left = Bounds {
+            origin: point(px(-1700.), px(100.)),
+            size: size(px(1280.), px(850.)),
+        };
+        assert_eq!(
+            cascaded_window_bounds(on_left, Some(left_display)),
+            Bounds {
+                origin: point(
+                    px(-1700.) + NEW_WINDOW_CASCADE_OFFSET,
+                    px(100.) + NEW_WINDOW_CASCADE_OFFSET,
+                ),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+
+        // Oversized parent is clamped to visible display bounds.
+        let oversized = Bounds {
+            origin: point(px(50.), px(50.)),
+            size: size(px(2400.), px(1400.)),
+        };
+        assert_eq!(cascaded_window_bounds(oversized, Some(visible)), visible);
+
+        // Without display metadata, offsets without clamping.
+        assert_eq!(
+            cascaded_window_bounds(parent, None),
+            Bounds {
+                origin: point(
+                    px(200.) + NEW_WINDOW_CASCADE_OFFSET,
+                    px(100.) + NEW_WINDOW_CASCADE_OFFSET,
+                ),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn new_window_shortcut_opens_independent_empty_window_across_focus_contexts(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("session.json");
+        let file_a = directory.path().join("a.log");
+        let file_b = directory.path().join("b.log");
+        std::fs::write(&file_a, "ERROR alpha\nINFO beta\n").unwrap();
+        std::fs::write(&file_b, "WARN gamma\nINFO delta\n").unwrap();
+        let canonical_a = file_a.canonicalize().unwrap_or_else(|_| file_a.clone());
+        let canonical_b = file_b.canonicalize().unwrap_or_else(|_| file_b.clone());
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_path.display().to_string());
+
+        // Seed a saved session so we can verify new windows do NOT restore its tabs and
+        // closing/saving an untouched empty new window does NOT clobber session.json.
+        let saved_session = Session {
+            version: 1,
+            active: 0,
+            tabs: vec![SavedTab {
+                path: canonical_a.clone(),
+                query: "ERROR".into(),
+                options: config.search.clone(),
+                bookmarks: BTreeSet::new(),
+                selected: 0,
+                follow: false,
+            }],
+            recent: vec![canonical_a.clone()],
+            results_height: Some(310.0),
+            zoom_percent: Some(120),
+        };
+        saved_session.save(&state_path).unwrap();
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+            register_global_actions(config.clone(), cx);
+        });
+
+        let new_window_key = if cfg!(target_os = "macos") {
+            "cmd-shift-n"
+        } else {
+            "ctrl-shift-n"
+        };
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_launch(
+                config.clone(),
+                WindowLaunch::Initial(Vec::new()),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Initial window restores saved session and exposes the formatted NewWindow shortcut.
+        view.read_with(vcx, |view, _| {
+            assert_eq!(view.tabs.len(), 1);
+            assert_eq!(view.tabs[0].path, canonical_a);
+            assert_eq!(view.zoom_percent, 120);
+            assert_eq!(view.target_results_height, 310.0);
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                view.theme.shortcut(Command::NewWindow).as_deref(),
+                Some("⌘⇧N")
+            );
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(
+                view.theme.shortcut(Command::NewWindow).as_deref(),
+                Some("Ctrl+Shift+N")
+            );
+        });
+        assert_eq!(vcx.windows().len(), 1);
+
+        let wait_for_new_window = |vcx: &mut VisualTestContext, before: &[AnyWindowHandle]| {
+            vcx.run_until_parked();
+            let after = vcx.windows();
+            assert_eq!(
+                after.len(),
+                before.len() + 1,
+                "expected exactly one new window to open"
+            );
+            after
+                .into_iter()
+                .find(|handle| !before.contains(handle))
+                .expect("newly opened window handle")
+        };
+
+        // 1. Trigger secondary-shift-n from the main log pane.
+        let before = vcx.windows();
+        vcx.simulate_keystrokes(new_window_key);
+        let second_handle = wait_for_new_window(vcx, &before);
+        let second_window = second_handle
+            .downcast::<Workspace>()
+            .expect("second window is a Workspace");
+
+        // The new window is empty (welcome screen), focused, inherits recent/layout/zoom,
+        // and does not overwrite session.json while still empty.
+        second_window
+            .update(vcx, |second, window, cx| {
+                assert!(second.tabs.is_empty());
+                assert!(second.focus.is_focused(window));
+                assert_eq!(second.recent, vec![canonical_a.clone()]);
+                assert_eq!(second.zoom_percent, 120);
+                assert_eq!(second.target_results_height, 310.0);
+                assert!(second.ephemeral_only);
+                second.save_session(cx);
+            })
+            .unwrap();
+        let session_after_empty_save = Session::load(&state_path, &config).unwrap();
+        assert_eq!(session_after_empty_save.tabs.len(), 1);
+        assert_eq!(session_after_empty_save.tabs[0].path, canonical_a);
+
+        // Opening a file in the second window works independently without affecting window 1,
+        // and enables session saving for the second window.
+        second_window
+            .update(vcx, |second, _window, cx| {
+                second.open(file_b.clone(), cx);
+                assert!(!second.ephemeral_only);
+                second.save_session(cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        view.read_with(vcx, |first, _| {
+            assert_eq!(first.tabs.len(), 1);
+            assert_eq!(first.tabs[0].path, canonical_a);
+        });
+        let session_after_open = Session::load(&state_path, &config).unwrap();
+        assert_eq!(session_after_open.tabs.len(), 1);
+        assert_eq!(session_after_open.tabs[0].path, canonical_b);
+
+        // 2. Trigger secondary-shift-n from Search, FilePath, GoTo, Presets, and Welcome contexts.
+        for focus_cmd in [
+            Command::FocusSearch,
+            Command::FocusFilePath,
+            Command::GoToLine,
+            Command::TogglePresets,
+        ] {
+            view.update_in(vcx, |view, window, cx| {
+                view.command(focus_cmd, window, cx);
+            });
+            vcx.run_until_parked();
+            let before = vcx.windows();
+            vcx.simulate_keystrokes(new_window_key);
+            let opened = wait_for_new_window(vcx, &before)
+                .downcast::<Workspace>()
+                .expect("opened Workspace");
+            opened
+                .update(vcx, |ws, window, _cx| {
+                    assert!(ws.tabs.is_empty());
+                    assert!(ws.focus.is_focused(window));
+                })
+                .unwrap();
+        }
+
+        // Also works from the empty welcome screen after closing all tabs.
+        view.update_in(vcx, |view, window, cx| {
+            view.command(Command::CloseTab, window, cx);
+            assert!(view.tabs.is_empty());
+        });
+        vcx.run_until_parked();
+        let before = vcx.windows();
+        vcx.simulate_keystrokes(new_window_key);
+        let welcome_opened = wait_for_new_window(vcx, &before)
+            .downcast::<Workspace>()
+            .expect("welcome-opened Workspace");
+        welcome_opened
+            .update(vcx, |ws, window, _cx| {
+                assert!(ws.tabs.is_empty());
+                assert!(ws.focus.is_focused(window));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn global_new_window_action_opens_empty_window_without_active_window(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+            register_global_actions(config.clone(), cx);
+        });
+        assert!(cx.windows().is_empty());
+
+        cx.update(|cx| {
+            cx.dispatch_action(&Execute {
+                command: Command::NewWindow,
+            });
+        });
+        cx.run_until_parked();
+
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1);
+        let handle = windows[0]
+            .downcast::<Workspace>()
+            .expect("opened Workspace");
+        handle
+            .update(cx, |ws, window, _cx| {
+                assert!(ws.tabs.is_empty());
+                assert!(ws.focus.is_focused(window));
+                assert!(ws.ephemeral_only);
+            })
+            .unwrap();
     }
 }

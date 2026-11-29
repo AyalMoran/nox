@@ -47,6 +47,7 @@
         "RegexMode",
         "TextInput",
         "Search",
+        "Snippet",
         "FilePath",
         "GoTo",
         "Presets",
@@ -56,6 +57,7 @@
     "Command": {
       "type": "string",
       "enum": [
+        "new_window",
         "open",
         "close_tab",
         "restore_closed_tab",
@@ -114,6 +116,9 @@
         "toggle_presets",
         "apply_preset",
         "append_preset",
+        "next_snippet_placeholder",
+        "previous_snippet_placeholder",
+        "exit_snippet",
         "increase_filter_height",
         "decrease_filter_height",
         "zoom_in",

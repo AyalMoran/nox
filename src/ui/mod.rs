@@ -469,20 +469,11 @@ struct SharedAppConfig {
 
 impl Global for SharedAppConfig {}
 
+#[derive(Default)]
 struct SettingsWindowState {
     handle: Option<WindowHandle<SettingsModal>>,
     last_section: SettingsSection,
     sidebar_collapsed: bool,
-}
-
-impl Default for SettingsWindowState {
-    fn default() -> Self {
-        Self {
-            handle: None,
-            last_section: SettingsSection::Highlighting,
-            sidebar_collapsed: false,
-        }
-    }
 }
 
 impl Global for SettingsWindowState {}
@@ -8815,7 +8806,7 @@ fn open_or_focus_settings_window(
             let (last_section, sidebar_collapsed) = cx
                 .try_global::<SettingsWindowState>()
                 .map(|state| (state.last_section, state.sidebar_collapsed))
-                .unwrap_or((SettingsSection::Highlighting, false));
+                .unwrap_or_default();
             match cx.open_window(options, |window, cx| {
                 cx.new(|cx| {
                     SettingsModal::new(
@@ -20481,7 +20472,7 @@ mod tests {
             let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
             scx.run_until_parked();
 
-            // Starts on Highlighting with expanded sidebar.
+            // Starts on Appearance with expanded sidebar.
             let expanded_width = f32::from(
                 scx.debug_bounds("settings-sidebar")
                     .expect("sidebar")
@@ -20494,13 +20485,80 @@ mod tests {
             );
             settings_handle
                 .read_with(&scx, |modal, _| {
-                    assert_eq!(modal.active_section(), SettingsSection::Highlighting);
+                    assert_eq!(modal.active_section(), SettingsSection::Appearance);
                     assert!(!modal.sidebar_collapsed());
                 })
                 .unwrap();
 
             // Redundant header close button was removed since Settings is a native window.
             assert!(scx.debug_bounds("settings-close").is_none());
+
+            // Sidebar sections render in order with Highlighting below Saved Patterns.
+            let nav_cases = [
+                (
+                    SettingsSection::Appearance,
+                    "settings-nav-appearance",
+                    "settings-section-title-row-appearance",
+                    "settings-section-title-appearance",
+                ),
+                (
+                    SettingsSection::Viewer,
+                    "settings-nav-viewer",
+                    "settings-section-title-row-viewer",
+                    "settings-section-title-viewer",
+                ),
+                (
+                    SettingsSection::Search,
+                    "settings-nav-search",
+                    "settings-section-title-row-search",
+                    "settings-section-title-search",
+                ),
+                (
+                    SettingsSection::Patterns,
+                    "settings-nav-patterns",
+                    "settings-section-title-row-patterns",
+                    "settings-section-title-patterns",
+                ),
+                (
+                    SettingsSection::Highlighting,
+                    "settings-nav-highlighting",
+                    "settings-section-title-row-highlighting",
+                    "settings-section-title-highlighting",
+                ),
+                (
+                    SettingsSection::Window,
+                    "settings-nav-window",
+                    "settings-section-title-row-window",
+                    "settings-section-title-window",
+                ),
+                (
+                    SettingsSection::Files,
+                    "settings-nav-files",
+                    "settings-section-title-row-files",
+                    "settings-section-title-files",
+                ),
+                (
+                    SettingsSection::Keyboard,
+                    "settings-nav-keyboard",
+                    "settings-section-title-row-keyboard",
+                    "settings-section-title-keyboard",
+                ),
+            ];
+            let expected = nav_cases.map(|(section, _, _, _)| section);
+            assert_eq!(SettingsSection::ALL, expected.as_slice());
+            let mut prev_bottom = None;
+            for (_, nav_id, _, _) in nav_cases {
+                let bounds = scx
+                    .debug_bounds(nav_id)
+                    .unwrap_or_else(|| panic!("missing nav item {nav_id}"));
+                if let Some(prev) = prev_bottom {
+                    assert!(
+                        bounds.origin.y >= prev,
+                        "expected {nav_id} below previous item ({bounds:?} vs {prev:?})"
+                    );
+                }
+                prev_bottom = Some(bounds.bottom());
+            }
 
             // Collapse sidebar to compact icon-only rail.
             let toggle = scx
@@ -20524,18 +20582,12 @@ mod tests {
                 .read_with(&scx, |modal, _| assert!(modal.sidebar_collapsed()))
                 .unwrap();
 
-            // Every section remains one click away while collapsed.
-            let nav_cases = [
-                (SettingsSection::Highlighting, "settings-nav-highlighting"),
-                (SettingsSection::Appearance, "settings-nav-appearance"),
-                (SettingsSection::Viewer, "settings-nav-viewer"),
-                (SettingsSection::Search, "settings-nav-search"),
-                (SettingsSection::Patterns, "settings-nav-patterns"),
-                (SettingsSection::Window, "settings-nav-window"),
-                (SettingsSection::Files, "settings-nav-files"),
-                (SettingsSection::Keyboard, "settings-nav-keyboard"),
-            ];
-            for (section, nav_id) in nav_cases {
+            // Every section remains one click away while collapsed, with a small reset icon
+            // placed to the left of each section title rather than in the top window header.
+            let header_bounds = scx
+                .debug_bounds("settings-header")
+                .expect("settings window header");
+            for (section, nav_id, title_row_id, title_id) in nav_cases {
                 let pos = scx
                     .debug_bounds(nav_id)
                     .unwrap_or_else(|| panic!("missing nav item {nav_id}"))
@@ -20547,6 +20599,31 @@ mod tests {
                         assert_eq!(modal.active_section(), section);
                     })
                     .unwrap();
+
+                let reset_bounds = scx
+                    .debug_bounds("settings-reset-section")
+                    .unwrap_or_else(|| panic!("missing reset icon for {section:?}"));
+                let title_row_bounds = scx
+                    .debug_bounds(title_row_id)
+                    .unwrap_or_else(|| panic!("missing title row {title_row_id}"));
+                let title_bounds = scx
+                    .debug_bounds(title_id)
+                    .unwrap_or_else(|| panic!("missing title {title_id}"));
+                assert!(
+                    reset_bounds.origin.y >= header_bounds.bottom(),
+                    "reset icon for {section:?} should not live in the top header"
+                );
+                assert!(
+                    reset_bounds.origin.y >= title_row_bounds.origin.y - px(1.0)
+                        && reset_bounds.bottom() <= title_row_bounds.bottom() + px(1.0),
+                    "reset icon for {section:?} should align vertically inside the title row"
+                );
+                assert!(
+                    reset_bounds.right() <= title_bounds.origin.x,
+                    "reset icon for {section:?} should sit to the left of the section title"
+                );
+                assert_eq!(reset_bounds.size.width, px(20.0));
+                assert_eq!(reset_bounds.size.height, px(20.0));
             }
 
             // Close via Escape shortcut (OS window close & Cmd/Ctrl+W also remain available).
@@ -20627,6 +20704,13 @@ mod tests {
 
         {
             let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let hl_nav = scx
+                .debug_bounds("settings-nav-highlighting")
+                .expect("highlighting nav item")
+                .center();
+            scx.simulate_click(hl_nav, Modifiers::none());
             scx.run_until_parked();
 
             // Highlighting controls align on the top title row of the section header.
@@ -21173,23 +21257,38 @@ mod tests {
                 })
                 .unwrap();
 
-            // Filter shortcuts for open_settings (resets scroll offset), verify Context height matches Key Sequence height, and rebind live.
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+
+            // Filter shortcuts by command string only (removed human labels do not match),
+            // verify single-line Action and Context/Key heights, and rebind live.
             click_id(&mut scx, "settings-kb-filter");
+            scx.simulate_input("open settings");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-kb-row-1").is_none());
+            assert!(scx.debug_bounds("settings-kb-action-1").is_none());
+
+            scx.simulate_keystrokes(select_all);
             scx.simulate_input("open_settings");
             scx.run_until_parked();
+            let action_bounds = scx
+                .debug_bounds("settings-kb-action-1")
+                .expect("keyboard action cell");
             let ctx_bounds = scx
                 .debug_bounds("settings-kb-context-1")
                 .expect("keyboard context badge");
             let keys_box_bounds = scx
                 .debug_bounds("settings-kb-keys-1-box")
                 .expect("keyboard keys input container");
+            assert!(
+                action_bounds.size.height <= components::CONTROL_HEIGHT,
+                "expected single-line action cell ({action_bounds:?}) <= CONTROL_HEIGHT"
+            );
             assert_eq!(ctx_bounds.size.height, components::CONTROL_HEIGHT);
             assert_eq!(ctx_bounds.size.height, keys_box_bounds.size.height);
-            let select_all = if cfg!(target_os = "macos") {
-                "cmd-a"
-            } else {
-                "ctrl-a"
-            };
             click_id(&mut scx, "settings-kb-keys-1");
             scx.simulate_keystrokes(select_all);
             scx.simulate_input("secondary-;");
@@ -21295,9 +21394,15 @@ mod tests {
                 let action = scx
                     .debug_bounds("settings-new-kb-action")
                     .expect("new keybinding action trigger");
+                let action_value = scx
+                    .debug_bounds("settings-new-kb-action-value")
+                    .expect("new keybinding action value");
                 let context = scx
                     .debug_bounds("settings-new-kb-context")
                     .expect("new keybinding context trigger");
+                let context_value = scx
+                    .debug_bounds("settings-new-kb-context-value")
+                    .expect("new keybinding context value");
                 let keys_box = scx
                     .debug_bounds("settings-new-kb-keys-box")
                     .expect("new keybinding keys box");
@@ -21340,6 +21445,16 @@ mod tests {
                 assert_eq!(action.size.height, components::CONTROL_HEIGHT);
                 assert_eq!(context.size.height, components::CONTROL_HEIGHT);
                 assert_eq!(keys_box.size.height, components::CONTROL_HEIGHT);
+                // Dropdown triggers render selected values directly at inner left inset
+                // (1px border + 8px px_2() padding = 9px) without prefix labels.
+                assert!(
+                    (f32::from(action_value.origin.x - action.origin.x) - 9.0).abs() <= 1.5,
+                    "{label}: Action trigger value should start at left inset without prefix ({action_value:?} inside {action:?})"
+                );
+                assert!(
+                    (f32::from(context_value.origin.x - context.origin.x) - 9.0).abs() <= 1.5,
+                    "{label}: Context trigger value should start at left inset without prefix ({context_value:?} inside {context:?})"
+                );
             };
             assert_full_width_controls(&mut scx, "expanded sidebar");
 
@@ -21404,6 +21519,13 @@ mod tests {
             scx.simulate_keystrokes("enter");
             scx.run_until_parked();
             assert!(scx.debug_bounds("settings-new-kb-action-menu").is_some());
+            click_id(&mut scx, "settings-new-kb-dropdown-filter-clear");
+            assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_none());
+
+            // Removed human labels (e.g. "exclude matches" for toggle_invert) do not match.
+            scx.simulate_input("exclude matches");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_some());
             click_id(&mut scx, "settings-new-kb-dropdown-filter-clear");
             assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_none());
 
@@ -21475,6 +21597,13 @@ mod tests {
                 context_menu.origin.y >= context_trigger.bottom(),
                 "context menu ({context_menu:?}) should open below trigger ({context_trigger:?})"
             );
+            let context_opt0 = scx
+                .debug_bounds("settings-new-kb-context-option-0")
+                .expect("context option 0");
+            assert_eq!(
+                first_opt_before.size.height, context_opt0.size.height,
+                "action dropdown options should match single-line context option height"
+            );
 
             // Pick config::KeyContext::FilterLog via mouse click in Context dropdown.
             assert_eq!(config::KeyContext::ALL[3], config::KeyContext::FilterLog);
@@ -21512,6 +21641,386 @@ mod tests {
             assert_eq!(persisted.action, Command::ToggleBookmark);
             assert_eq!(persisted.context, config::KeyContext::FilterLog);
             assert_eq!(persisted.keys, "secondary-shift-b");
+        }
+    }
+
+    #[gpui::test]
+    fn settings_preset_select_text_shows_optional_badge_only_when_empty(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let ws_handle = cx.add_window(|window, cx| Workspace::new(config, Vec::new(), window, cx));
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let bounds = scx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("expected element {id}"));
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            click_id(&mut scx, "settings-nav-patterns");
+
+            assert_eq!(settings::PRESET_SELECT_TEXT_PLACEHOLDER, "Select text");
+
+            let select_box = scx
+                .debug_bounds("settings-preset-select-0-box")
+                .expect("preset 0 select text box");
+            let select_input_empty = scx
+                .debug_bounds("settings-preset-select-0")
+                .expect("preset 0 select text input");
+            let optional_badge = scx
+                .debug_bounds("settings-preset-select-optional-0")
+                .expect("preset 0 optional badge when empty");
+
+            assert_eq!(select_box.size.width, settings::PRESET_SELECT_TEXT_WIDTH);
+            assert_eq!(select_box.size.height, components::CONTROL_HEIGHT);
+            assert!(
+                select_input_empty.right() <= optional_badge.origin.x,
+                "input ({select_input_empty:?}) should sit to the left of Optional badge ({optional_badge:?})"
+            );
+            assert!(
+                optional_badge.right() <= select_box.right() + px(0.5),
+                "Optional badge ({optional_badge:?}) should stay inside select box ({select_box:?})"
+            );
+
+            // Clicking the Optional badge focuses the input; typing hides the badge and expands the input.
+            click_id(&mut scx, "settings-preset-select-optional-0");
+            scx.simulate_input("error");
+            scx.run_until_parked();
+
+            let optional_after_input = scx.debug_bounds("settings-preset-select-optional-0");
+            assert!(
+                optional_after_input.is_none(),
+                "Optional badge should hide once select_text is non-empty"
+            );
+            let select_input_filled = scx
+                .debug_bounds("settings-preset-select-0")
+                .expect("preset 0 select text input when filled");
+            assert!(
+                select_input_filled.size.width > select_input_empty.size.width,
+                "select text input should expand when Optional badge hides ({select_input_filled:?} vs {select_input_empty:?})"
+            );
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    let preset = &view.config.search.presets[0];
+                    assert_eq!(preset.select_text.as_deref(), Some("error"));
+                })
+                .unwrap();
+
+            // Clearing the field restores the Optional badge and clears select_text.
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_keystrokes("backspace");
+            scx.run_until_parked();
+
+            let optional_after_clear = scx.debug_bounds("settings-preset-select-optional-0");
+            assert!(
+                optional_after_clear.is_some(),
+                "Optional badge should reappear when select_text is cleared"
+            );
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.search.presets[0].select_text, None);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn settings_color_pickers_show_hex_only_in_palette_and_left_align(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let log_path = dir.path().join("sample.log");
+        std::fs::write(&log_path, "ERROR boom\nWARN slow\n").unwrap();
+        let log = Arc::new(LogFile::open(&log_path, &AtomicBool::new(false)).unwrap());
+
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(
+                config,
+                Some(cfg_dir.clone()),
+                vec![log_path.clone()],
+                window,
+                cx,
+            )
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.tabs[0].log = Some(log);
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let mut bounds = scx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("expected element {id}"));
+                if let Some(content) = scx.debug_bounds("settings-content")
+                    && bounds.origin.x >= content.origin.x
+                {
+                    if bounds.bottom() > content.bottom() {
+                        let delta = f32::from(bounds.bottom() - content.bottom()) + 40.0;
+                        scx.simulate_event(ScrollWheelEvent {
+                            position: content.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(-delta))),
+                            modifiers: Modifiers::none(),
+                            touch_phase: TouchPhase::Moved,
+                        });
+                        scx.run_until_parked();
+                        bounds = scx
+                            .debug_bounds(id)
+                            .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                    } else if bounds.origin.y < content.origin.y {
+                        let delta = f32::from(content.origin.y - bounds.origin.y) + 40.0;
+                        scx.simulate_event(ScrollWheelEvent {
+                            position: content.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                            modifiers: Modifiers::none(),
+                            touch_phase: TouchPhase::Moved,
+                        });
+                        scx.run_until_parked();
+                        bounds = scx
+                            .debug_bounds(id)
+                            .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                    }
+                }
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            let assert_palette_space_between =
+                |scx: &mut VisualTestContext, hex_box_id: &'static str, label: &str| {
+                    let row = scx
+                        .debug_bounds("settings-color-palette-row")
+                        .expect("palette row");
+                    let swatches = scx
+                        .debug_bounds("settings-color-palette-swatches")
+                        .expect("palette swatches");
+                    let hex_box = scx
+                        .debug_bounds(hex_box_id)
+                        .unwrap_or_else(|| panic!("expected {hex_box_id}"));
+                    assert!(
+                        (f32::from(swatches.origin.x) - f32::from(row.origin.x)).abs() <= 0.5,
+                        "{label}: swatches ({swatches:?}) should align flush left in palette row ({row:?})"
+                    );
+                    assert!(
+                        (f32::from(hex_box.right()) - f32::from(row.right())).abs() <= 0.5,
+                        "{label}: hex input ({hex_box:?}) should align flush far right in palette row ({row:?})"
+                    );
+                    assert!(
+                        hex_box.origin.x > swatches.right() + px(12.0),
+                        "{label}: expected space-between gap separating swatches ({swatches:?}) and hex input ({hex_box:?})"
+                    );
+                    assert!(
+                        (f32::from(swatches.center().y) - f32::from(hex_box.center().y)).abs()
+                            <= 1.0,
+                        "{label}: swatches ({swatches:?}) and hex input ({hex_box:?}) should vertically center on the same line"
+                    );
+                };
+
+            // Appearance Theme Colors: hex inputs are hidden by default and swatches are left-justified.
+            click_id(&mut scx, "settings-nav-appearance");
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-background").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-accent").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-border").is_none());
+
+            for (item_id, swatch_id, label_id) in [
+                (
+                    "settings-color-item-accent",
+                    "settings-color-swatch-accent",
+                    "settings-color-label-accent",
+                ),
+                (
+                    "settings-color-item-border",
+                    "settings-color-swatch-border",
+                    "settings-color-label-border",
+                ),
+            ] {
+                let item = scx.debug_bounds(item_id).expect("theme color item");
+                let swatch = scx.debug_bounds(swatch_id).expect("theme color swatch");
+                let label = scx.debug_bounds(label_id).expect("theme color label");
+                assert!(
+                    (f32::from(swatch.origin.x) - f32::from(item.origin.x)).abs() <= 0.5,
+                    "{swatch_id} ({swatch:?}) should be left-justified inside {item_id} ({item:?})"
+                );
+                assert!(
+                    swatch.right() < label.origin.x,
+                    "{swatch_id} ({swatch:?}) should sit to the left of {label_id} ({label:?})"
+                );
+            }
+
+            // Clicking Accent swatch opens palette strip on left with Accent hex input on far right.
+            click_id(&mut scx, "settings-color-swatch-accent");
+            assert!(scx.debug_bounds("settings-color-palette").is_some());
+            assert!(scx.debug_bounds("settings-color-hex-border").is_none());
+            assert_palette_space_between(
+                &mut scx,
+                "settings-color-hex-accent-box",
+                "appearance accent",
+            );
+
+            // Invalid hex displays error inside palette strip and Enter does not dismiss; valid hex applies live and Enter closes + persists.
+            let initial_accent = ws_handle
+                .read_with(&scx, |view, _| view.config.appearance.accent.clone())
+                .unwrap();
+            click_id(&mut scx, "settings-color-hex-accent");
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("#12");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette-error").is_some());
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.appearance.accent, initial_accent);
+                })
+                .unwrap();
+            scx.simulate_keystrokes("enter");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette").is_some());
+
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("#112233");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette-error").is_none());
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.appearance.accent, "#112233");
+                })
+                .unwrap();
+            scx.simulate_keystrokes("enter");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-accent").is_none());
+            assert_eq!(
+                Config::load(Some(&cfg_dir)).unwrap().appearance.accent,
+                "#112233"
+            );
+
+            // Reopen Accent, enter invalid draft, press Escape: closes palette and clears invalid state.
+            click_id(&mut scx, "settings-color-swatch-accent");
+            click_id(&mut scx, "settings-color-hex-accent");
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("not-a-color");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette-error").is_some());
+            scx.simulate_keystrokes("escape");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            click_id(&mut scx, "settings-color-swatch-accent");
+            assert!(scx.debug_bounds("settings-color-palette-error").is_none());
+
+            // Highlighting: hex inputs are hidden by default and color swatches are left-justified (not centered).
+            click_id(&mut scx, "settings-nav-highlighting");
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-1").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-2").is_none());
+
+            let col_color = scx
+                .debug_bounds("settings-hl-col-color")
+                .expect("highlighting Color column header");
+            let cell0 = scx
+                .debug_bounds("settings-hl-color-cell-0")
+                .expect("highlighting row 0 color cell");
+            let swatch0 = scx
+                .debug_bounds("settings-hl-color-swatch-0")
+                .expect("highlighting row 0 color swatch");
+            assert!(
+                (f32::from(swatch0.origin.x) - f32::from(cell0.origin.x)).abs() <= 0.5,
+                "row 0 color swatch ({swatch0:?}) should be left-justified inside color cell ({cell0:?})"
+            );
+            assert!(
+                (f32::from(swatch0.origin.x) - f32::from(col_color.origin.x)).abs() <= 0.5,
+                "row 0 color swatch ({swatch0:?}) should align left with Color column header ({col_color:?})"
+            );
+            let left_inset = f32::from(swatch0.origin.x - cell0.origin.x);
+            let right_inset = f32::from(cell0.right() - swatch0.right());
+            assert!(
+                right_inset > left_inset + 4.0,
+                "row 0 color swatch should sit left-justified, not centered (left_inset={left_inset}, right_inset={right_inset})"
+            );
+
+            // Clicking row 0 swatch opens palette strip on left with row 0 hex input on far right.
+            click_id(&mut scx, "settings-hl-color-swatch-0");
+            assert!(scx.debug_bounds("settings-color-palette").is_some());
+            assert!(scx.debug_bounds("settings-hl-hex-1").is_none());
+            assert_palette_space_between(&mut scx, "settings-hl-hex-0-box", "highlighting row 0");
+
+            // Edit row 0 hex color directly inside palette strip, verify live update, and toggle swatch closed to persist.
+            click_id(&mut scx, "settings-hl-hex-0");
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("#44aa88");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.highlighting.rules[0].color, "#44AA88");
+                    assert_eq!(view.highlights[0].1, 0x44AA88);
+                })
+                .unwrap();
+            click_id(&mut scx, "settings-hl-color-swatch-0");
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_none());
+            assert_eq!(
+                Config::load(Some(&cfg_dir)).unwrap().highlighting.rules[0].color,
+                "#44AA88"
+            );
+
+            // Switching directly from row 0 swatch to row 1 swatch moves the palette and hex input cleanly.
+            click_id(&mut scx, "settings-hl-color-swatch-0");
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_some());
+            click_id(&mut scx, "settings-hl-color-swatch-1");
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_none());
+            assert_palette_space_between(&mut scx, "settings-hl-hex-1-box", "highlighting row 1");
         }
     }
 }

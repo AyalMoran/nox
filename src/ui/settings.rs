@@ -33,6 +33,10 @@ use std::{
 const SIDEBAR_EXPANDED_WIDTH: f32 = 196.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 48.0;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const HIGHLIGHT_COLOR_COL_WIDTH: Pixels = px(40.0);
+const COLOR_HEX_INPUT_WIDTH: Pixels = px(88.0);
+pub(super) const PRESET_SELECT_TEXT_WIDTH: Pixels = px(176.0);
+pub(super) const PRESET_SELECT_TEXT_PLACEHOLDER: &str = "Select text";
 
 const COLOR_PALETTE: &[(&str, &str)] = &[
     ("Rose", "#F38BA8"),
@@ -180,6 +184,40 @@ enum ColorPickerTarget {
     Appearance(AppearanceColorField),
 }
 
+impl ColorPickerTarget {
+    fn field_key(self) -> FieldKey {
+        match self {
+            Self::Highlight(index) => FieldKey::HighlightColor(index),
+            Self::Appearance(token) => FieldKey::ColorToken(token),
+        }
+    }
+
+    fn hex_input_id(self) -> ElementId {
+        match self {
+            Self::Highlight(index) => ("hl-hex", index).into(),
+            Self::Appearance(token) => format!("color-hex-{}", token.id()).into(),
+        }
+    }
+
+    fn hex_input_selector(self) -> String {
+        match self {
+            Self::Highlight(index) => format!("settings-hl-hex-{index}"),
+            Self::Appearance(token) => format!("settings-color-hex-{}", token.id()),
+        }
+    }
+
+    fn current_color(self, config: &Config) -> Option<&str> {
+        match self {
+            Self::Highlight(index) => config
+                .highlighting
+                .rules
+                .get(index)
+                .map(|rule| rule.color.as_str()),
+            Self::Appearance(token) => Some(token.get(config)),
+        }
+    }
+}
+
 struct FieldSlot {
     state: Entity<EditableTextState>,
     last_version: u16,
@@ -204,6 +242,13 @@ impl NewBindingDropdown {
         match self {
             Self::Action => "settings-new-kb-action",
             Self::Context => "settings-new-kb-context",
+        }
+    }
+
+    fn value_selector(self) -> &'static str {
+        match self {
+            Self::Action => "settings-new-kb-action-value",
+            Self::Context => "settings-new-kb-context-value",
         }
     }
 
@@ -249,13 +294,6 @@ impl NewBindingDropdown {
         }
     }
 
-    fn prefix_label(self) -> &'static str {
-        match self {
-            Self::Action => "Action:",
-            Self::Context => "Context:",
-        }
-    }
-
     fn filter_placeholder(self) -> &'static str {
         match self {
             Self::Action => "Filter actions…",
@@ -298,17 +336,20 @@ impl NewBindingDropdown {
         }
     }
 
+    fn option_text(self, index: usize) -> &'static str {
+        match self {
+            Self::Action => Command::ALL[index].as_str(),
+            Self::Context => KeyContext::ALL[index].as_str(),
+        }
+    }
+
     fn filtered_indices(self, query: &str) -> Vec<usize> {
         let q = query.trim().to_ascii_lowercase();
         match self {
             Self::Action => Command::ALL
                 .iter()
                 .enumerate()
-                .filter(|(_, cmd)| {
-                    q.is_empty()
-                        || cmd.label().to_ascii_lowercase().contains(&q)
-                        || cmd.as_str().contains(&q)
-                })
+                .filter(|(_, cmd)| q.is_empty() || cmd.as_str().contains(&q))
                 .map(|(index, _)| index)
                 .collect(),
             Self::Context => KeyContext::ALL
@@ -336,13 +377,14 @@ struct NewBindingDraft {
     _subscriptions: Vec<Subscription>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
-    Highlighting,
+    #[default]
     Appearance,
     Viewer,
     Search,
     Patterns,
+    Highlighting,
     Window,
     Files,
     Keyboard,
@@ -350,11 +392,11 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     pub const ALL: &'static [SettingsSection] = &[
-        Self::Highlighting,
         Self::Appearance,
         Self::Viewer,
         Self::Search,
         Self::Patterns,
+        Self::Highlighting,
         Self::Window,
         Self::Files,
         Self::Keyboard,
@@ -362,10 +404,10 @@ impl SettingsSection {
 
     pub fn config_section(self) -> ConfigSection {
         match self {
-            Self::Highlighting => ConfigSection::Highlighting,
             Self::Appearance => ConfigSection::Appearance,
             Self::Viewer => ConfigSection::Viewer,
             Self::Search | Self::Patterns => ConfigSection::Search,
+            Self::Highlighting => ConfigSection::Highlighting,
             Self::Window => ConfigSection::Window,
             Self::Files => ConfigSection::Files,
             Self::Keyboard => ConfigSection::Keyboard,
@@ -381,11 +423,11 @@ impl SettingsSection {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Highlighting => "Highlighting",
             Self::Appearance => "Appearance",
             Self::Viewer => "Viewer",
             Self::Search => "Search",
             Self::Patterns => "Saved Patterns",
+            Self::Highlighting => "Highlighting",
             Self::Window => "Window",
             Self::Files => "Files & Session",
             Self::Keyboard => "Keyboard",
@@ -394,9 +436,6 @@ impl SettingsSection {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Highlighting => {
-                "Colorize matching log lines automatically using ordered regular expressions."
-            }
             Self::Appearance => {
                 "Configure interface fonts, log monospace fonts, and semantic color tokens."
             }
@@ -405,6 +444,9 @@ impl SettingsSection {
             }
             Self::Search => "Configure default search options applied to newly opened tabs.",
             Self::Patterns => "Manage saved search patterns and interactive snippet presets.",
+            Self::Highlighting => {
+                "Colorize matching log lines automatically using ordered regular expressions."
+            }
             Self::Window => {
                 "Configure window title, default size, filter pane layout, and status bar."
             }
@@ -419,11 +461,11 @@ impl SettingsSection {
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::Highlighting => Icon::Highlighter,
             Self::Appearance => Icon::Palette,
             Self::Viewer => Icon::Sliders,
             Self::Search => Icon::Search,
             Self::Patterns => Icon::ListFilter,
+            Self::Highlighting => Icon::Highlighter,
             Self::Window => Icon::AppWindow,
             Self::Files => Icon::Folder,
             Self::Keyboard => Icon::Keyboard,
@@ -431,7 +473,7 @@ impl SettingsSection {
     }
 
     pub fn uses_fixed_table_layout(self) -> bool {
-        matches!(self, Self::Highlighting | Self::Patterns | Self::Keyboard)
+        matches!(self, Self::Patterns | Self::Highlighting | Self::Keyboard)
     }
 }
 
@@ -601,9 +643,8 @@ impl SettingsModal {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_color_picker.take().is_some() {
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+        if self.active_color_picker.is_some() {
+            self.close_color_picker(window, cx);
             return;
         }
         if self
@@ -1184,10 +1225,47 @@ impl SettingsModal {
         }
     }
 
+    fn reconcile_color_picker_field(&mut self, target: ColorPickerTarget, cx: &mut Context<Self>) {
+        if let Some(current) = target.current_color(&self.config).map(str::to_owned) {
+            self.set_field_silently(target.field_key(), &current, cx);
+        } else {
+            self.field_errors.remove(&target.field_key());
+        }
+    }
+
+    fn close_color_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.active_color_picker.take() {
+            self.reconcile_color_picker_field(prev, cx);
+            self.flush_pending_persist(cx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_color_picker(
+        &mut self,
+        target: ColorPickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_color_picker == Some(target) {
+            self.close_color_picker(window, cx);
+            return;
+        }
+        if let Some(prev) = self.active_color_picker.take() {
+            self.reconcile_color_picker_field(prev, cx);
+            self.flush_pending_persist(cx);
+        }
+        self.reconcile_color_picker_field(target, cx);
+        self.active_color_picker = Some(target);
+        cx.notify();
+    }
+
     fn apply_palette_color(
         &mut self,
         target: ColorPickerTarget,
         hex: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match target {
@@ -1196,6 +1274,7 @@ impl SettingsModal {
                     rule.color = hex.to_owned();
                     self.set_field_silently(FieldKey::HighlightColor(index), hex, cx);
                     self.active_color_picker = None;
+                    self.focus_handle.focus(window, cx);
                     self.emit_change(ConfigSection::Highlighting, true, cx);
                 }
             }
@@ -1203,6 +1282,7 @@ impl SettingsModal {
                 token.set(&mut self.config, hex.to_owned());
                 self.set_field_silently(FieldKey::ColorToken(token), hex, cx);
                 self.active_color_picker = None;
+                self.focus_handle.focus(window, cx);
                 self.refresh_theme(cx);
                 self.emit_change(ConfigSection::Appearance, true, cx);
             }
@@ -1732,6 +1812,37 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn build_field_text_input(
+        &self,
+        id: impl Into<ElementId>,
+        selector: String,
+        state: &Entity<EditableTextState>,
+        placeholder: &'static str,
+        placeholder_color: Hsla,
+        mono: bool,
+    ) -> AnyElement {
+        let t = &self.theme;
+        text_input(id)
+            .debug_selector(move || selector.clone())
+            .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
+            .state(state.downgrade())
+            .placeholder(placeholder)
+            .caret_color(t.accent)
+            .placeholder_color(placeholder_color)
+            .font(if mono {
+                t.mono_font_spec()
+            } else {
+                t.ui_font_spec()
+            })
+            .text_size(t.small_size)
+            .line_height(relative(1.35))
+            .min_w_0()
+            .w_full()
+            .whitespace_nowrap()
+            .overflow_x_scroll()
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_field_input(
         &self,
@@ -1781,26 +1892,114 @@ impl SettingsModal {
                         cx.stop_propagation();
                     }),
                 )
-                .child(
-                    text_input(id)
-                        .debug_selector(move || selector.clone())
-                        .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
-                        .state(slot.state.downgrade())
-                        .placeholder(placeholder)
-                        .caret_color(t.accent)
-                        .placeholder_color(t.muted)
-                        .font(if mono {
-                            t.mono_font_spec()
-                        } else {
-                            t.ui_font_spec()
-                        })
-                        .text_size(t.small_size)
-                        .line_height(relative(1.35))
-                        .min_w_0()
-                        .w_full()
-                        .whitespace_nowrap()
-                        .overflow_x_scroll(),
-                );
+                .child(self.build_field_text_input(
+                    id,
+                    selector,
+                    &slot.state,
+                    placeholder,
+                    t.muted,
+                    mono,
+                ));
+        }
+        box_el
+    }
+
+    fn render_preset_select_input(
+        &self,
+        index: usize,
+        has_warning: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = &self.theme;
+        let key = FieldKey::PresetSelectText(index);
+        let slot = self.fields.get(&key);
+        let is_empty = slot.is_none_or(|s| s.state.read(cx).as_str().is_empty());
+        let focused = slot.is_some_and(|s| s.state.read(cx).focus_handle(cx).is_focused(window));
+        let optional_empty = is_empty && !focused && !has_warning;
+        let border = if focused {
+            t.accent_border
+        } else if has_warning {
+            t.warning.opacity(0.75)
+        } else {
+            t.border
+        };
+        let tip_theme = t.clone();
+
+        let mut box_el = div()
+            .id(("preset-select-box", index))
+            .debug_selector(move || format!("settings-preset-select-{index}-box"))
+            .w(PRESET_SELECT_TEXT_WIDTH)
+            .h(CONTROL_HEIGHT)
+            .flex_shrink_0()
+            .pl_2()
+            .when(is_empty, |el| el.pr_1())
+            .when(!is_empty, |el| el.pr_2())
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(border)
+            .when(optional_empty, |el| {
+                let hover_bg = t.hover.opacity(0.35);
+                let hover_border = t.muted.opacity(0.65);
+                el.border_dashed()
+                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            })
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .tooltip_show_delay(TOOLTIP_DELAY)
+            .tooltip(move |_, cx| {
+                Tooltip::view(
+                    "Optional: pattern text to pre-select when applied",
+                    None,
+                    tip_theme.clone(),
+                    cx,
+                )
+            });
+
+        if let Some(slot) = slot {
+            let state = slot.state.clone();
+            let placeholder_color = if optional_empty {
+                t.muted.opacity(0.8)
+            } else {
+                t.muted
+            };
+            let input = self.build_field_text_input(
+                ("preset-select", index),
+                format!("settings-preset-select-{index}"),
+                &slot.state,
+                PRESET_SELECT_TEXT_PLACEHOLDER,
+                placeholder_color,
+                true,
+            );
+            box_el = box_el
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        state.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(div().flex_1().min_w_0().overflow_hidden().child(input))
+                .when(is_empty, |el| {
+                    el.child(
+                        div()
+                            .debug_selector(move || {
+                                format!("settings-preset-select-optional-{index}")
+                            })
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(t.elevated)
+                            .font(t.ui_font_spec())
+                            .text_size(px(10.0))
+                            .text_color(t.muted.opacity(0.85))
+                            .child("Optional"),
+                    )
+                });
         }
         box_el
     }
@@ -1893,17 +2092,18 @@ impl SettingsModal {
         &self,
         target: ColorPickerTarget,
         current_hex: &str,
+        show_bottom_border: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let t = &self.theme;
-        let mut strip = div()
-            .debug_selector(|| "settings-color-palette".into())
-            .flex_shrink_0()
-            .px_3()
-            .py_2()
-            .bg(t.elevated)
-            .border_b_1()
-            .border_color(t.border)
+        let field_key = target.field_key();
+        let color_err = self.field_errors.get(&field_key).cloned();
+        let is_highlight = matches!(target, ColorPickerTarget::Highlight(_));
+
+        let mut swatches = div()
+            .debug_selector(|| "settings-color-palette-swatches".into())
+            .min_w_0()
             .flex()
             .items_center()
             .flex_wrap()
@@ -1926,7 +2126,7 @@ impl SettingsModal {
             let hex_owned = (*hex).to_owned();
             let swatch_id = format!("swatch-{hex}");
             let selector = format!("settings-palette-swatch-{}", &hex[1..]);
-            strip = strip.child(
+            swatches = swatches.child(
                 div()
                     .id(swatch_id)
                     .debug_selector(move || selector.clone())
@@ -1948,12 +2148,70 @@ impl SettingsModal {
                     .tooltip(move |_, cx| {
                         Tooltip::view(tip_label.clone(), None, tip_theme.clone(), cx)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_palette_color(target, &hex_owned, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_palette_color(target, &hex_owned, window, cx);
                     })),
             );
         }
-        strip
+
+        let hex_input = self
+            .render_field_input(
+                target.hex_input_id(),
+                target.hex_input_selector(),
+                field_key,
+                "#RRGGBB",
+                true,
+                Some(COLOR_HEX_INPUT_WIDTH),
+                window,
+                cx,
+            )
+            .on_action(
+                cx.listener(move |this, _: &input_actions::Enter, window, cx| {
+                    if !this.field_errors.contains_key(&field_key) {
+                        this.close_color_picker(window, cx);
+                    }
+                }),
+            );
+
+        let main_row = div()
+            .debug_selector(|| "settings-color-palette-row".into())
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(swatches)
+            .child(hex_input);
+
+        div()
+            .debug_selector(|| "settings-color-palette".into())
+            .flex_shrink_0()
+            .when(is_highlight, |el| el.px_3p5())
+            .when(!is_highlight, |el| el.px_3())
+            .py_2()
+            .bg(t.elevated)
+            .when(show_bottom_border, |el| {
+                el.border_b_1().border_color(t.border)
+            })
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(main_row)
+            .when_some(color_err, |el, msg| {
+                el.child(
+                    div()
+                        .debug_selector(|| "settings-color-palette-error".into())
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .text_size(t.xs_size)
+                        .text_color(t.danger)
+                        .child(Icon::AlertTriangle.element(px(11.0), t.danger))
+                        .child(msg),
+                )
+            })
     }
 
     fn render_header(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -1969,7 +2227,6 @@ impl SettingsModal {
             .map(|dir| dir.display().to_string())
             .unwrap_or_else(|| "Changes apply live for this session".to_owned());
         let tip_theme = t.clone();
-        let reset_tip_theme = t.clone();
         let sidebar_tip = if self.sidebar_collapsed {
             "Expand sidebar"
         } else {
@@ -2056,7 +2313,6 @@ impl SettingsModal {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(!self.field_errors.is_empty(), |el| {
                         el.child(
                             div()
@@ -2093,43 +2349,7 @@ impl SettingsModal {
                                     .child(message),
                             )
                         })
-                    })
-                    .child(
-                        div()
-                            .id("settings-reset-section")
-                            .debug_selector(|| "settings-reset-section".into())
-                            .h(CONTROL_HEIGHT)
-                            .px_2p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.background)
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(t.xs_size)
-                            .text_color(t.muted)
-                            .cursor_pointer()
-                            .hover({
-                                let hover = t.hover;
-                                let fg = t.foreground;
-                                move |s| s.bg(hover).text_color(fg)
-                            })
-                            .child(Icon::RotateCcw.element(px(12.0), t.muted))
-                            .child("Reset section")
-                            .tooltip_show_delay(TOOLTIP_DELAY)
-                            .tooltip(move |_, cx| {
-                                Tooltip::view(
-                                    "Restore default values for this section",
-                                    None,
-                                    reset_tip_theme.clone(),
-                                    cx,
-                                )
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_active_section(window, cx);
-                            })),
-                    ),
+                    }),
             )
     }
 
@@ -2254,16 +2474,49 @@ impl SettingsModal {
 
     fn section_badge_count(&self, section: SettingsSection) -> Option<usize> {
         match section {
-            SettingsSection::Highlighting => Some(self.config.highlighting.rules.len()),
             SettingsSection::Patterns => Some(self.config.search.presets.len()),
+            SettingsSection::Highlighting => Some(self.config.highlighting.rules.len()),
             SettingsSection::Keyboard => Some(self.config.keyboard.bindings.len()),
             _ => None,
         }
     }
 
-    fn render_section_header(&self, section: SettingsSection, right: Option<AnyElement>) -> Div {
+    fn render_section_header(
+        &self,
+        section: SettingsSection,
+        right: Option<AnyElement>,
+        cx: &Context<Self>,
+    ) -> Div {
         let t = &self.theme;
         let key_name = section.key_name();
+        let reset_tip_theme = t.clone();
+        let reset_tooltip = SharedString::from(format!("Reset {} to defaults", section.label()));
+        let reset_group = SharedString::from(format!("settings-reset-{key_name}"));
+        let reset_hover_bg = t.hover;
+        let reset_hover_fg = t.foreground;
+        let reset_icon = Icon::RotateCcw.element(ICON_XS, t.muted);
+
+        let reset_button = div()
+            .id(format!("settings-reset-{key_name}"))
+            .group(reset_group.clone())
+            .debug_selector(|| "settings-reset-section".into())
+            .size(px(20.0))
+            .flex_shrink_0()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(reset_hover_bg))
+            .child(reset_icon.group_hover(reset_group, move |s| s.text_color(reset_hover_fg)))
+            .tooltip_show_delay(TOOLTIP_DELAY)
+            .tooltip(move |_, cx| {
+                Tooltip::view(reset_tooltip.clone(), None, reset_tip_theme.clone(), cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.reset_active_section(window, cx);
+            }));
+
         div()
             .debug_selector(move || format!("settings-section-header-{key_name}"))
             .flex_shrink_0()
@@ -2289,10 +2542,21 @@ impl SettingsModal {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.foreground)
-                                    .child(section.label()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(reset_button)
+                                    .child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("settings-section-title-{key_name}")
+                                            })
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.foreground)
+                                            .child(section.label()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -2416,9 +2680,9 @@ impl SettingsModal {
             .child(rows_body)
     }
 
-    fn render_card(&self, title: &'static str, rows: Vec<AnyElement>) -> Div {
+    fn render_card_shell(&self, title: &'static str) -> Div {
         let t = &self.theme;
-        let mut card = div()
+        div()
             .rounded_lg()
             .border_1()
             .border_color(t.border)
@@ -2439,7 +2703,12 @@ impl SettingsModal {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.muted)
                     .child(title),
-            );
+            )
+    }
+
+    fn render_card(&self, title: &'static str, rows: Vec<AnyElement>) -> Div {
+        let t = &self.theme;
+        let mut card = self.render_card_shell(title);
         let len = rows.len();
         for (idx, row) in rows.into_iter().enumerate() {
             card = card.child(
@@ -2540,7 +2809,16 @@ impl SettingsModal {
         let table_header = self
             .render_table_header_bar()
             .gap_2p5()
-            .child(div().w(px(124.0)).flex_shrink_0().child("Color"))
+            .child(
+                div()
+                    .debug_selector(|| "settings-hl-col-color".into())
+                    .w(HIGHLIGHT_COLOR_COL_WIDTH)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .child("Color"),
+            )
             .child(div().w(px(120.0)).flex_shrink_0().child("Name"))
             .child(div().flex_1().min_w_0().child("Pattern (Regex)"))
             .child(
@@ -2586,14 +2864,11 @@ impl SettingsModal {
                 .field_errors
                 .get(&FieldKey::HighlightPattern(index))
                 .cloned();
-            let color_err = self
-                .field_errors
-                .get(&FieldKey::HighlightColor(index))
-                .cloned();
             let case_sensitive = rule.case_sensitive;
             let is_first = index == 0;
             let is_last = index + 1 == rule_count;
             let tip_theme = t.clone();
+            let tip_label = SharedString::from(format!("Pick highlight color · {}", rule.color));
             let case_tip_theme = t.clone();
             let up_tip_theme = t.clone();
             let down_tip_theme = t.clone();
@@ -2616,11 +2891,12 @@ impl SettingsModal {
                         .gap_2p5()
                         .child(
                             div()
-                                .w(px(124.0))
+                                .debug_selector(move || format!("settings-hl-color-cell-{index}"))
+                                .w(HIGHLIGHT_COLOR_COL_WIDTH)
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .justify_start()
                                 .child(
                                     color_swatch_badge(
                                         ("hl-color-swatch", index),
@@ -2634,35 +2910,18 @@ impl SettingsModal {
                                     .tooltip_show_delay(TOOLTIP_DELAY)
                                     .tooltip(move |_, cx| {
                                         Tooltip::view(
-                                            "Pick highlight color",
+                                            tip_label.clone(),
                                             None,
                                             tip_theme.clone(),
                                             cx,
                                         )
                                     })
                                     .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.active_color_picker = if this.active_color_picker
-                                                == Some(picker_target)
-                                            {
-                                                None
-                                            } else {
-                                                Some(picker_target)
-                                            };
-                                            cx.notify();
+                                        move |this, _, window, cx| {
+                                            this.toggle_color_picker(picker_target, window, cx);
                                         },
                                     )),
-                                )
-                                .child(self.render_field_input(
-                                    ("hl-hex", index),
-                                    format!("settings-hl-hex-{index}"),
-                                    FieldKey::HighlightColor(index),
-                                    "#RRGGBB",
-                                    true,
-                                    Some(px(88.0)),
-                                    window,
-                                    cx,
-                                )),
+                                ),
                         )
                         .child(self.render_field_input(
                             ("hl-name", index),
@@ -2796,7 +3055,7 @@ impl SettingsModal {
                                 )),
                         ),
                 )
-                .when_some(color_err.or(pattern_err), |el, msg| {
+                .when_some(pattern_err, |el, msg| {
                     el.child(
                         div()
                             .flex()
@@ -2812,7 +3071,7 @@ impl SettingsModal {
             rows.push(row.into_any_element());
             if picker_open {
                 rows.push(
-                    self.render_palette_strip(picker_target, &rule.color, cx)
+                    self.render_palette_strip(picker_target, &rule.color, true, window, cx)
                         .into_any_element(),
                 );
             }
@@ -2831,7 +3090,11 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(SettingsSection::Highlighting, Some(header_controls)))
+            .child(self.render_section_header(
+                SettingsSection::Highlighting,
+                Some(header_controls),
+                cx,
+            ))
             .child(table)
             .child(
                 div()
@@ -2948,55 +3211,7 @@ impl SettingsModal {
             ],
         );
 
-        let mut color_table = div()
-            .rounded_lg()
-            .border_1()
-            .border_color(t.border)
-            .bg(t.background)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(32.0))
-                    .px_3()
-                    .bg(t.elevated)
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(t.xs_size)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.muted)
-                            .child("Theme Colors"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(t.xs_size)
-                                    .text_color(t.muted)
-                                    .child("Match preview:"),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(t.match_highlight_bg)
-                                    .text_color(t.match_highlight_fg)
-                                    .font(t.mono_font_spec())
-                                    .text_size(t.xs_size)
-                                    .child("ERROR"),
-                            ),
-                    ),
-            );
+        let mut color_table = self.render_card_shell("Theme Colors");
 
         let pairs: Vec<&[AppearanceColorField]> = AppearanceColorField::ALL.chunks(2).collect();
         let pair_count = pairs.len();
@@ -3005,88 +3220,62 @@ impl SettingsModal {
                 self.active_color_picker == Some(ColorPickerTarget::Appearance(token))
             });
             let mut row = div()
+                .debug_selector(move || format!("settings-color-row-{row_idx}"))
                 .px_3()
                 .py_2()
                 .when(row_idx + 1 < pair_count || active_in_row.is_some(), |el| {
                     el.border_b_1().border_color(t.border.opacity(0.6))
                 })
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_4();
 
             for &token in pair {
                 let current_hex = token.get(&self.config);
                 let target = ColorPickerTarget::Appearance(token);
                 let picker_open = self.active_color_picker == Some(target);
-                let err = self.field_errors.get(&FieldKey::ColorToken(token)).cloned();
                 let token_id = token.id();
+                let tip_theme = t.clone();
+                let tip_label = SharedString::from(format!("Pick color · {current_hex}"));
 
-                row =
-                    row.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .min_w_0()
-                                            .child(
-                                                color_swatch_badge(
-                                                    format!("color-swatch-{token_id}"),
-                                                    current_hex,
-                                                    picker_open,
-                                                    t,
-                                                )
-                                                .debug_selector(move || {
-                                                    format!("settings-color-swatch-{token_id}")
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.active_color_picker =
-                                                        if this.active_color_picker == Some(target)
-                                                        {
-                                                            None
-                                                        } else {
-                                                            Some(target)
-                                                        };
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(t.small_size)
-                                                    .text_color(t.foreground)
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .child(token.label()),
-                                            ),
-                                    )
-                                    .child(self.render_field_input(
-                                        format!("color-hex-{token_id}"),
-                                        format!("settings-color-hex-{token_id}"),
-                                        FieldKey::ColorToken(token),
-                                        "#RRGGBB",
-                                        true,
-                                        Some(px(86.0)),
-                                        window,
-                                        cx,
-                                    )),
+                row = row.child(
+                    div()
+                        .debug_selector(move || format!("settings-color-item-{token_id}"))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .gap_2()
+                        .child(
+                            color_swatch_badge(
+                                format!("color-swatch-{token_id}"),
+                                current_hex,
+                                picker_open,
+                                t,
                             )
-                            .when_some(err, |el, msg| {
-                                el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
-                            }),
-                    );
+                            .debug_selector(move || format!("settings-color-swatch-{token_id}"))
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(move |_, cx| {
+                                Tooltip::view(tip_label.clone(), None, tip_theme.clone(), cx)
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.toggle_color_picker(target, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || format!("settings-color-label-{token_id}"))
+                                .text_size(t.small_size)
+                                .text_color(t.foreground)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(token.label()),
+                        ),
+                );
             }
 
             color_table = color_table.child(row);
@@ -3094,6 +3283,8 @@ impl SettingsModal {
                 color_table = color_table.child(self.render_palette_strip(
                     ColorPickerTarget::Appearance(active_token),
                     active_token.get(&self.config),
+                    row_idx + 1 < pair_count,
+                    window,
                     cx,
                 ));
             }
@@ -3103,7 +3294,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Appearance, None))
+            .child(self.render_section_header(SettingsSection::Appearance, None, cx))
             .child(typography_card)
             .child(color_table)
     }
@@ -3309,7 +3500,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Viewer, None))
+            .child(self.render_section_header(SettingsSection::Viewer, None, cx))
             .child(display_card)
             .child(behavior_card)
     }
@@ -3463,7 +3654,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Search, None))
+            .child(self.render_section_header(SettingsSection::Search, None, cx))
             .child(defaults_card)
     }
 
@@ -3518,6 +3709,7 @@ impl SettingsModal {
             let is_last = index + 1 == preset_count;
             let expr_err = self.field_errors.get(&FieldKey::PresetExpr(index)).cloned();
             let warning = preset.select_text_warning();
+            let has_select_warning = warning.is_some();
             let hl_tip_theme = t.clone();
             let case_tip_theme = t.clone();
             let word_tip_theme = t.clone();
@@ -3696,13 +3888,9 @@ impl SettingsModal {
                                 cx,
                             ))
                             .when(!is_snippet, |el| {
-                                el.child(self.render_field_input(
-                                    ("preset-select", index),
-                                    format!("settings-preset-select-{index}"),
-                                    FieldKey::PresetSelectText(index),
-                                    "Select text (opt.)",
-                                    true,
-                                    Some(px(124.0)),
+                                el.child(self.render_preset_select_input(
+                                    index,
+                                    has_select_warning,
                                     window,
                                     cx,
                                 ))
@@ -3797,7 +3985,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(SettingsSection::Patterns, Some(add_preset_btn)))
+            .child(self.render_section_header(SettingsSection::Patterns, Some(add_preset_btn), cx))
             .child(table)
     }
 
@@ -3986,7 +4174,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Window, None))
+            .child(self.render_section_header(SettingsSection::Window, None, cx))
             .child(card)
     }
 
@@ -4083,7 +4271,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Files, None))
+            .child(self.render_section_header(SettingsSection::Files, None, cx))
             .child(session_card)
             .child(favorites_card)
             .child(startup_card)
@@ -4226,10 +4414,7 @@ impl SettingsModal {
         let t = &self.theme;
         let is_open = draft.open_dropdown == Some(kind);
         let selected_index = kind.selected_index(draft);
-        let value_label = match kind {
-            NewBindingDropdown::Action => Command::ALL[selected_index].label(),
-            NewBindingDropdown::Context => KeyContext::ALL[selected_index].as_str(),
-        };
+        let value_label = kind.option_text(selected_index);
 
         let trigger_bounds = kind.trigger_bounds(draft);
         let tracked_bounds = trigger_bounds.clone();
@@ -4265,33 +4450,16 @@ impl SettingsModal {
             .child(bounds_tracker)
             .child(
                 div()
+                    .debug_selector(move || kind.value_selector().into())
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .font(t.mono_font_spec())
+                    .text_size(t.xs_size)
+                    .text_color(t.foreground)
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(t.xs_size)
-                            .text_color(t.muted)
-                            .child(kind.prefix_label()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .when(kind == NewBindingDropdown::Context, |el| {
-                                el.font(t.mono_font_spec())
-                            })
-                            .text_size(t.xs_size)
-                            .text_color(t.foreground)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(value_label),
-                    ),
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(value_label),
             )
             .child(
                 (if is_open {
@@ -4453,64 +4621,21 @@ impl SettingsModal {
                     let is_selected = option_index == selected_index;
                     let is_highlighted = row_index == highlighted;
                     let hover_bg = t.hover;
-                    let label_el = match kind {
-                        NewBindingDropdown::Action => {
-                            let cmd = Command::ALL[option_index];
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(t.xs_size)
-                                        .font_weight(if is_selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if is_selected {
-                                            t.accent
-                                        } else {
-                                            t.foreground
-                                        })
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(cmd.label()),
-                                )
-                                .child(
-                                    div()
-                                        .font(t.mono_font_spec())
-                                        .text_size(px(10.0))
-                                        .text_color(t.muted)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(cmd.as_str()),
-                                )
-                                .into_any_element()
-                        }
-                        NewBindingDropdown::Context => {
-                            let ctx = KeyContext::ALL[option_index];
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font(t.mono_font_spec())
-                                .text_size(t.xs_size)
-                                .font_weight(if is_selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_selected { t.accent } else { t.foreground })
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(ctx.as_str())
-                                .into_any_element()
-                        }
-                    };
+                    let label_el = div()
+                        .flex_1()
+                        .min_w_0()
+                        .font(t.mono_font_spec())
+                        .text_size(t.xs_size)
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_selected { t.accent } else { t.foreground })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(kind.option_text(option_index));
 
                     list = list.child(
                         div()
@@ -4630,7 +4755,6 @@ impl SettingsModal {
                 }
                 binding.keys.to_ascii_lowercase().contains(&query)
                     || binding.action.as_str().contains(&query)
-                    || binding.action.label().to_ascii_lowercase().contains(&query)
                     || binding
                         .context
                         .as_str()
@@ -4940,26 +5064,16 @@ impl SettingsModal {
                             .gap_2()
                             .child(
                                 div()
+                                    .debug_selector(move || format!("settings-kb-action-{index}"))
                                     .flex_1()
                                     .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(t.small_size)
-                                            .text_color(t.foreground)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(binding.action.label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .font(t.mono_font_spec())
-                                            .text_size(px(10.0))
-                                            .text_color(t.muted)
-                                            .child(binding.action.as_str()),
-                                    ),
+                                    .font(t.mono_font_spec())
+                                    .text_size(t.small_size)
+                                    .text_color(t.foreground)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(binding.action.as_str()),
                             )
                             .child(
                                 div().w(px(164.0)).flex_shrink_0().child(
@@ -5027,7 +5141,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(SettingsSection::Keyboard, Some(add_btn)))
+            .child(self.render_section_header(SettingsSection::Keyboard, Some(add_btn), cx))
             .child(filter_bar)
             .when_some(new_binding_card, |el, card| el.child(card))
             .child(table)
@@ -5087,11 +5201,11 @@ impl Render for SettingsModal {
         let uses_fixed_table = self.active_section.uses_fixed_table_layout();
 
         let content = match self.active_section {
-            SettingsSection::Highlighting => self.render_highlighting_section(window, cx),
             SettingsSection::Appearance => self.render_appearance_section(window, cx),
             SettingsSection::Viewer => self.render_viewer_section(window, cx),
             SettingsSection::Search => self.render_search_section(window, cx),
             SettingsSection::Patterns => self.render_patterns_section(window, cx),
+            SettingsSection::Highlighting => self.render_highlighting_section(window, cx),
             SettingsSection::Window => self.render_window_section(window, cx),
             SettingsSection::Files => self.render_files_section(window, cx),
             SettingsSection::Keyboard => self.render_keyboard_section(window, cx),

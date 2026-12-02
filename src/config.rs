@@ -14,6 +14,8 @@ use std::{
 pub const DEFAULT_FILTER_RESIZE_SENSITIVITY: f32 = 1.0;
 pub const MIN_FILTER_RESIZE_SENSITIVITY: f32 = 0.1;
 pub const MAX_FILTER_RESIZE_SENSITIVITY: f32 = 10.0;
+pub const DEFAULT_SEARCH_HISTORY_LIMIT: usize = 10;
+pub const MAX_SEARCH_HISTORY_LIMIT: usize = 1000;
 
 const HEX_COLOR_PATTERN: &str = r"^#[0-9A-Fa-f]{6}$";
 const MIN_FONT_SIZE: u16 = 8;
@@ -174,6 +176,10 @@ impl PresetToggle {
 
 fn default_highlight_matches() -> bool {
     true
+}
+
+fn default_history_limit() -> usize {
+    DEFAULT_SEARCH_HISTORY_LIMIT
 }
 
 fn deserialize_non_null_opt_string<'de, D>(
@@ -344,6 +350,9 @@ pub struct SearchConfig {
     pub context_lines: usize,
     #[schemars(range(min = 1, max = 10000000))]
     pub max_results: usize,
+    #[serde(default = "default_history_limit")]
+    #[schemars(range(min = 0, max = 1000))]
+    pub history_limit: usize,
     pub presets: Vec<Preset>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -450,6 +459,7 @@ pub enum Command {
     SelectToLineEnd,
     DeleteToLineStart,
     DeleteToLineEnd,
+    OpenAbout,
 }
 impl Command {
     pub const ALL: &'static [Command] = &[
@@ -528,6 +538,7 @@ impl Command {
         Self::SelectToLineEnd,
         Self::DeleteToLineStart,
         Self::DeleteToLineEnd,
+        Self::OpenAbout,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -607,6 +618,7 @@ impl Command {
             Self::SelectToLineEnd => "select_to_line_end",
             Self::DeleteToLineStart => "delete_to_line_start",
             Self::DeleteToLineEnd => "delete_to_line_end",
+            Self::OpenAbout => "open_about",
         }
     }
 }
@@ -893,6 +905,10 @@ impl Config {
         ensure!(
             s.context_lines <= 100 && (1..=10000000).contains(&s.max_results),
             "search: invalid context or result limit"
+        );
+        ensure!(
+            s.history_limit <= MAX_SEARCH_HISTORY_LIMIT,
+            "search.history_limit must be 0..={MAX_SEARCH_HISTORY_LIMIT}"
         );
         ensure!(
             a.text_selection_opacity.is_finite() && (0.0..=1.0).contains(&a.text_selection_opacity),

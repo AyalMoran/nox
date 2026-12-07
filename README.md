@@ -1,10 +1,12 @@
 # Nox
 
-[![CI](https://github.com/o3wiz/nox/actions/workflows/ci.yml/badge.svg)](https://github.com/o3wiz/nox/actions/workflows/ci.yml)
-[![Release](https://github.com/o3wiz/nox/actions/workflows/release.yml/badge.svg)](https://github.com/o3wiz/nox/actions/workflows/release.yml)
+[![CI](https://github.com/AyalMoran/nox/actions/workflows/ci.yml/badge.svg)](https://github.com/AyalMoran/nox/actions/workflows/ci.yml)
+[![Release](https://github.com/AyalMoran/nox/actions/workflows/release.yml/badge.svg)](https://github.com/AyalMoran/nox/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A fast, native GPU-accelerated log explorer written in Rust with [GPUI Community Edition](https://gpui-ce.github.io/), inspired by the workflow of [Klogg](https://github.com/variar/klogg).
+
+This is a fork of [o3wiz/nox](https://github.com/o3wiz/nox).
 
 - **Split view**: Browse the full file on top and filtered search results below, with a clickable match overview along the side.
 - **Fast on large files**: Background indexing and searching with virtualized rendering for both panes.
@@ -19,17 +21,9 @@ cat app.log | nox - /var/log/worker.log
 
 ## Installation
 
-### Homebrew (macOS)
-
-```sh
-brew install --cask o3wiz/tap/nox
-```
-
-Installs **Nox.app** into `/Applications` and links the `nox` CLI onto your `PATH` (if Homebrew's Python `nox` formula is already installed, Homebrew keeps the formula binary and installs **Nox.app** alongside it). Release builds are ad-hoc signed, so if Gatekeeper blocks first launch, run `xattr -cr /Applications/Nox.app` or right-click **Nox.app** → **Open**.
-
 ### Pre-built releases
 
-Download the latest archive for your platform from [GitHub Releases](https://github.com/o3wiz/nox/releases) (checksums are in `SHA256SUMS.txt`):
+Download the latest archive for your platform from [GitHub Releases](https://github.com/AyalMoran/nox/releases) (checksums are in `SHA256SUMS.txt`):
 
 - **macOS (Apple Silicon / Intel)**: Open `Nox-<version>-<arch>.dmg` and drag **Nox.app** to **Applications** (or grab the standalone CLI `.tar.gz`).
   - Release builds are ad-hoc signed. If Gatekeeper blocks first launch, run `xattr -cr /Applications/Nox.app` or right-click **Nox.app** → **Open**.
@@ -52,11 +46,13 @@ Requires Rust `1.95+` (edition 2024) and the [GPUI CE build prerequisites](https
 
 ```sh
 # Install directly with Cargo
-cargo install --git https://github.com/o3wiz/nox --locked
+cargo install --git https://github.com/AyalMoran/nox --locked
 
 # Or build and run from a local clone
 cargo run -- fixtures/demo.log
 ```
+
+On macOS, `make install-macos` from a local clone builds **Nox.app**, installs it into `/Applications`, and links the `nox` CLI into `~/.local/bin` (override with `CLI_LINK_DIR=...`, or set it empty to skip).
 
 ## Using the viewer
 

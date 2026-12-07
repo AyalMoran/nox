@@ -5,6 +5,9 @@ HOST_ARCH := $(shell uname -m)
 DIST_DIR := dist
 CARGO_TARGET_DIR ?= target
 BIN_NAME := nox
+# Directory on PATH where install-macos links the CLI; set empty to skip linking.
+CLI_LINK_DIR ?= $(HOME)/.local/bin
+INSTALLED_BIN := /Applications/Nox.app/Contents/MacOS/$(BIN_NAME)
 
 ifeq ($(HOST_ARCH),arm64)
 	MAC_ARCH := arm64
@@ -31,7 +34,7 @@ help:
 	@echo "  make release        Build optimized release binary ($(CARGO_TARGET_DIR)/release/$(BIN_NAME))"
 	@echo "  make macos-app      Build signed macOS app bundle ($(DIST_DIR)/Nox.app)"
 	@echo "  make package-macos  Build macOS .app, .dmg, .app.zip, CLI .tar.gz, and SHA256SUMS"
-	@echo "  make install-macos  Build and install Nox.app into /Applications (and migrate existing config)"
+	@echo "  make install-macos  Build and install Nox.app into /Applications, link the CLI, and migrate existing config"
 	@echo "  make package-linux  Build Linux release .tar.gz with desktop entry, icon, and SHA256SUMS"
 	@echo "  make clean-dist     Remove $(DIST_DIR)/ packaging output"
 
@@ -101,10 +104,18 @@ package-macos: macos-app
 install-macos: macos-app
 	@rm -rf "/Applications/Nox.app"
 	@ditto "$(DIST_DIR)/Nox.app" "/Applications/Nox.app"
+	@if [ -n "$(CLI_LINK_DIR)" ]; then \
+		link="$(CLI_LINK_DIR)/$(BIN_NAME)"; \
+		if { [ ! -e "$$link" ] && [ ! -L "$$link" ]; } || [ "$$(readlink "$$link")" = "$(INSTALLED_BIN)" ]; then \
+			mkdir -p "$(CLI_LINK_DIR)" && ln -sfn "$(INSTALLED_BIN)" "$$link" && echo "Linked $$link"; \
+		else \
+			echo "Skipped CLI link: $$link already exists and is not this app's link"; \
+		fi; \
+	fi
 	@if [ -n "$(CONFIG_DIR)" ]; then \
-		"/Applications/Nox.app/Contents/MacOS/$(BIN_NAME)" --migrate-config "$(CONFIG_DIR)"; \
+		"$(INSTALLED_BIN)" --migrate-config "$(CONFIG_DIR)"; \
 	else \
-		"/Applications/Nox.app/Contents/MacOS/$(BIN_NAME)" --migrate-config; \
+		"$(INSTALLED_BIN)" --migrate-config; \
 	fi
 	@echo "Installed /Applications/Nox.app (v$(VERSION))"
 
